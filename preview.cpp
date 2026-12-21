@@ -302,7 +302,7 @@ int main(int argc,char** argv) {
         const float straight[]={1,0,0,0,0,1,0,0,0,0,1,0,.6073f,-2.031f,13.684f,1};
         if (!view.update(straight,p) || !view.project(640,329.143,movedRay) ||
             std::hypot(movedRay.x,movedRay.y)>1e-8) return 26;
-        // Both default captain eyes must see the same clear opening inside the frame.
+        // The original A330 pane has the same eye-relative opening as the A320.
         const float a320[]={1,0,0,0,0,1,0,0,0,0,1,0,1.65f*.3048f,-6.56f*.3048f,44.79f*.3048f,1};
         const float a332[]={1,0,0,0,0,1,0,0,0,0,1,0,1.61f*.3048f,-6.50f*.3048f,81.374f*.3048f,1};
         if(!view.update(a320,p)) return 153;
@@ -321,6 +321,27 @@ int main(int argc,char** argv) {
         for(auto pt:rim)
             if(pt.y<=topEdge || pt.x>=rightEdge) return 158;
         if(!view.project(640,329.143,movedRay) || std::hypot(movedRay.x,movedRay.y)>1e-8) return 157;
+        if (!view.update(a332,p,true,false,port::A330Pane::V2)) return 157;
+        const auto updated=view.pane;
+        if (updated[0].x>=rim[0].x || updated[11].y>=rim[11].y) return 158;
+        const float a333[]={1,0,0,0,0,1,0,0,0,0,1,0,1.61f*.3048f,-6.50f*.3048f,89.09f*.3048f,1};
+        if (!view.update(a333,p,true,true,port::A330Pane::V2)) return 159;
+        for(size_t j=0;j<updated.size();++j) {
+            auto u=updated[j],v=updated[(j+1)%updated.size()];
+            if(std::hypot(u.x-view.pane[j].x,u.y-view.pane[j].y)>.02) return 160;
+            for(auto pt:updated)
+                if((v.x-u.x)*(pt.y-u.y)-(v.y-u.y)*(pt.x-u.x)>1e-6) return 161;
+        }
+        if (!view.update(a332,p,true,false,port::A330Pane::V3)) return 162;
+        const auto structural=view.pane;
+        if (structural[0].x>=updated[0].x || structural[11].y>=updated[11].y) return 163;
+        if (!view.update(a333,p,true,true,port::A330Pane::V3)) return 164;
+        for(size_t j=0;j<structural.size();++j) {
+            auto u=structural[j],v=structural[(j+1)%structural.size()];
+            if(std::hypot(u.x-view.pane[j].x,u.y-view.pane[j].y)>.02) return 165;
+            for(auto pt:structural)
+                if((v.x-u.x)*(pt.y-u.y)-(v.y-u.y)*(pt.x-u.x)>1e-6) return 166;
+        }
         if (!view.update(a,p)) return 27;
         port::Vec2 forward;
         if (!view.project(640,329.143,forward) ||

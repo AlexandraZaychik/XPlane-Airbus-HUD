@@ -6,6 +6,7 @@
 #include "render/d2d.h"
 #include <algorithm>
 #include <fstream>
+#include <filesystem>
 #include <sstream>
 
 namespace port {
@@ -272,7 +273,7 @@ struct Guidance {
 
 struct Runways {
     std::vector<Runway> rows;
-    void load(const std::string& path) {
+    void load(const std::filesystem::path& path) {
         std::ifstream input(path);
         std::string line;
         while (std::getline(input,line)) {

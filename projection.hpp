@@ -5,6 +5,7 @@
 namespace port {
 // Birdie canvas, fixed in aircraft angular coordinates. No camera zoom or head
 // rotation is baked into the worker's image. Runway geometry retains eye position.
+enum class A330Pane { Original, V2, V3 };
 struct Collimator {
     static constexpr int width=1280,height=1024;
     static constexpr double cx=640,cy=329.143,focal=36.5714*180/kPi;
@@ -34,7 +35,7 @@ struct Collimator {
         return true;
     }
 
-    bool update(const float* a,const float* p,bool calibra=false,bool lr330=false) {
+    bool update(const float* a,const float* p,bool calibra=false,bool lr330=false,A330Pane version=A330Pane::Original) {
         for (int i=0;i<16;++i) if (!std::isfinite(a[i]) || !std::isfinite(p[i])) return false;
         if (p[0]<=0 || p[5]<=0 || p[11]>-.9 || std::abs(a[15]-1)>.001) return false;
         for (int col=0;col<3;++col) {
@@ -58,12 +59,17 @@ struct Collimator {
             {-.585,.706}, {-.593,.703}, {-.616,.686}, {-.619,.681},
         };
         static_assert(std::size(aperture)==std::tuple_size_v<decltype(pane)>);
-        // OBJ attachment minus reference CG, feet. Preserve the default eye-to-pane vector.
+        // OBJ attachment minus reference CG, feet. A330 mesh offsets are metres.
         const double dx=calibra?.04:0, dy=calibra?4.34:4.4, dz=lr330?(19.45-97.0):calibra?-69.834:-33.25;
+        const bool revisedPane=version!=A330Pane::Original;
+        const bool v3=version==A330Pane::V3;
         for (size_t i=0;i<pane.size();++i) {
-            const auto [x,y]=aperture[i];
+            const double x=aperture[i][0]-(v3?.037:0); double y=aperture[i][1];
+            // Keep upper clearance below the rigid rail. Only the pane extends down.
+            if (revisedPane && i<8) y=.7164002+(y-.7164002)*1.15;
             // Mid-plane of the 5.5 mm combiner, tilted four degrees.
-            const double z=-3.8695-.06993*(y-.7164);
+            const double z=-3.8695-.06993*(y-.7164)+(v3?.073:revisedPane?.046:0);
+            if (revisedPane) y+=v3?.069:.055;
             const double distance=eye[2]-(z+dz*.3048);
             if (!(distance>.01)) return false;
             pane[i]={cx+focal*(x+dx*.3048-eye[0])/distance,

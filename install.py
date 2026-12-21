@@ -71,8 +71,6 @@ def stage(a):
         data=(assets/name).read_bytes()
         if name.endswith('.obj'): validate_obj(data)
         files['objects/'+name]=data
-    if lr330: files[PLUGIN+"lr-a333.ini"]=b"[Laminar A330-300]\n"
-    elif calibra: files[PLUGIN+'calibra-a332.ini']=b'[Calibra A330-200]\n'
     files[PLUGIN+'64/win.xpl']=(OUT/'Release/win.xpl').read_bytes()
     if (a/PLUGIN/'win_x64/win.xpl').exists():
         files[PLUGIN+'win_x64/win.xpl']=None

@@ -41,8 +41,34 @@ std::string unifiedBindings(std::string text) {
 }
 
 std::string assetData(size_t i) {
-    std::string data(resource(103 + static_cast<unsigned>(i)));
-    return i < 2 ? unifiedBindings(std::move(data)) : std::move(data);
+    return std::string(resource((i < 2 ? 107 : 103) + static_cast<unsigned>(i)));
+}
+
+constexpr std::string_view v2Arm =
+    "ANIM_trans -0.3498581 0.9146750 -3.6828595 -0.3498581 0.9146750 -3.6828595";
+
+// Reconstruct the exact v2 payload without shipping a second copy of the mesh.
+bool matchesV2(size_t i, std::string_view data) {
+    if (i >= 2) return false;
+    auto mesh = assetData(i);
+    auto replace = [&](std::string_view from, std::string_view to) {
+        auto pos = mesh.find(from);
+        if (pos == mesh.npos) return false;
+        mesh.replace(pos,from.size(),to);
+        return true;
+    };
+    if (!replace(resource(110),v2Arm)) return false;
+    if (i==0) {
+        if (!replace("ANIM_trans 0.0332800 -1.3794000 7.6338000 0.0332800 -1.3794000 7.6338000",
+                     "ANIM_trans 0.0702800 -1.3934000 7.6068000 0.0702800 -1.3934000 7.6068000")) return false;
+    } else if (!replace("# A330 pane v3","# A330 pane v2")) return false;
+    return mesh == data;
+}
+
+bool knownAsset(size_t i, std::string_view data) {
+    const auto old = resource(103 + static_cast<unsigned>(i));
+    return data == old || data == assetData(i) ||
+           (i < 2 && data == unifiedBindings(std::string(old))) || matchesV2(i,data);
 }
 
 std::string textResource(unsigned id) {
@@ -78,7 +104,7 @@ void check(bool ok, bool chinese) {
         L"Attachment, cockpit mesh or HUD file conflict. No changes made.");
 }
 
-std::string attachmentBlock(int first, std::string_view eol) {
+std::string attachmentBlock(int first, std::string_view eol, bool legacy=false) {
     std::string block;
     const auto storage = textResource(101);
     const std::string_view templates(storage);
@@ -88,6 +114,7 @@ std::string attachmentBlock(int first, std::string_view eol) {
         const auto prefix = "P _obja/" + std::to_string(first + i) + "/";
         std::istringstream rows{std::string(fields[i])};
         for (std::string row; std::getline(rows, row);) {
+            if (legacy && i==1 && row=="_obj_flags 32771") row="_obj_flags 8195";
             block.append(prefix).append(row).append(eol);
         }
     }
@@ -170,7 +197,16 @@ Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
             clean.append(prefix).append(std::to_string(id-2)).append(text, at+slash, next-at-slash);
         } else clean.append(text, at, next-at);
     });
-    check(owned == attachmentBlock(hud[0], eol), chinese);
+    const auto desired = attachmentBlock(hud[0], eol);
+    if (owned != desired) {
+        check(owned == attachmentBlock(hud[0], eol, true), chinese);
+        if (!remove) {
+            const auto oldFlags = "P _obja/" + std::to_string(hud[1]) + "/_obj_flags 8195";
+            const auto offset = text.find(oldFlags);
+            check(offset != text.npos, chinese);
+            text.replace(offset+oldFlags.size()-4,4,"32771");
+        }
+    }
     if (remove) text.swap(clean);
     return result;
 }
@@ -249,11 +285,19 @@ void patchCockpit(std::string& text, bool installed, bool remove, bool chinese) 
         }
         commands.append(row).append(eol);
     }
-    const auto updatedCommands = unifiedBindings(commands);
+    const auto previousCommands = unifiedBindings(commands);
+    auto updatedCommands = previousCommands;
+    const auto arm = updatedCommands.find("ANIM_trans -0.3498581 ");
+    check(arm != std::string::npos, chinese);
+    updatedCommands.replace(arm, updatedCommands.find_first_of("\r\n",arm)-arm,resource(110));
     const auto original = std::string(lineAt(text, countsAt));
     const auto header = "# CalibraHUD counts ";
     if (installed) {
+        auto v2Commands = previousCommands;
+        v2Commands.replace(arm,v2Commands.find_first_of("\r\n",arm)-arm,v2Arm);
         if (text.find(updatedCommands) != text.npos) commands = updatedCommands;
+        else if (text.find(v2Commands) != text.npos) commands = v2Commands;
+        else if (text.find(previousCommands) != text.npos) commands = previousCommands;
         auto cmd = text.find(commands);
         check(firstIndex >= newVertices.size() && indexEnd >= newIndices.size() &&
               text.compare(firstIndex-newVertices.size(), newVertices.size(), newVertices) == 0 &&
@@ -389,7 +433,7 @@ void applyHud(const fs::path& folder, Action action, bool chinese) {
         for (size_t i = 0; i < assets.size(); ++i) {
             auto path = root / assets[i];
             auto current = read(path, chinese);
-            check(!current || *current == resource(103 + static_cast<unsigned>(i)) || *current == assetData(i), chinese);
+            check(!current || knownAsset(i,*current), chinese);
             changes.push_back({path, std::move(current), std::nullopt});
         }
         changes.push_back({cockpit, read(cockpit, chinese), std::move(mesh)});
@@ -415,8 +459,7 @@ void applyHud(const fs::path& folder, Action action, bool chinese) {
         const auto path = root / assets[i];
         auto current = read(path, chinese);
         auto expected = assetData(i);
-        check(!current || (state.installed && (*current == expected ||
-              *current == resource(103 + static_cast<unsigned>(i)))), chinese);
+        check(!current || (state.installed && knownAsset(i,*current)), chinese);
         File next;
         if (!remove) next = std::move(expected);
         else if (legacy) next = read(fs::path(path).concat(L".hud_backup"), chinese);

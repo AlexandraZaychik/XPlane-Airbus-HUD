@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <GL/gl.h>
 #include <XPLMPlugin.h>
+#include <XPLMPlanes.h>
+#include "aircraft_profile.hpp"
 #include <XPLMProcessing.h>
 #include <XPLMDataAccess.h>
 #include <XPLMDisplay.h>
@@ -16,6 +18,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include "avionics.hpp"
 #include "nd_capture.hpp"
 #include "controls.hpp"
@@ -29,8 +32,22 @@ Avionics avionics;
 NdCapture nd;
 bool lr330=false;
 bool calibra=false;
+A330Pane paneVersion=A330Pane::Original;
+A330Pane installedPane(const std::filesystem::path& objects) {
+    for (const auto name : {"CalibraHUDGlass.obj","ToLissHUDGlass.obj"}) {
+        std::ifstream file(objects/name);
+        if (!file) continue;
+        std::string line;
+        while (std::getline(file,line) && !line.starts_with("POINT_COUNTS")) {
+            if (line=="# A330 pane v3") return A330Pane::V3;
+            if (line=="# A330 pane v2") return A330Pane::V2;
+        }
+        return A330Pane::Original;
+    }
+    return A330Pane::Original;
+}
 Runways runways;
-std::filesystem::path simRoot;
+std::filesystem::path simRoot, pluginDir;
 struct StationCache {
     std::wstring id;
     int frequency=0;
@@ -110,7 +127,7 @@ bool sample(Frame& f,Collimator& view,int w,int h) {
     f.ap=engaged(ap1)||engaged(ap2)||((!ap1||!ap2)&&engaged(servos));
     float m[16]{},aircraft[16]{};
     if (XPLMGetDatavf(projection,m,0,16)!=16 ||
-        XPLMGetDatavf(aircraftMatrix,aircraft,0,16)!=16 || !view.update(aircraft,m,calibra,lr330)) return false;
+        XPLMGetDatavf(aircraftMatrix,aircraft,0,16)!=16 || !view.update(aircraft,m,calibra,lr330,paneVersion)) return false;
     f.brightness=controls.brightness;
     f.xwind=controls.xwind>.5f;
     f.declutter=controls.declutter;
@@ -378,7 +395,7 @@ bool createOverlay() {
 PLUGIN_API int XPluginStart(char* name,char* sig,char* desc) {
     strcpy_s(name,256,"ToLiss HUD");
     strcpy_s(sig,256,"eyderoe.toliss320hud");
-    strcpy_s(desc,256,"Airbus HUD v0.2 for Laminar A330-300, ToLiss A320 and Calibra A330-200 / X-Plane 12 (Birdie port)");
+    strcpy_s(desc,256,"Airbus HUD v0.3 for Laminar A330-300, ToLiss A320 and Calibra A330-200 / X-Plane 12 (Birdie port)");
     toggle=XPLMCreateCommand("ToLissHUD/toggle","Toggle ToLiss HUD");
     parentItem=XPLMAppendMenuItem(XPLMFindPluginsMenu(),"ToLiss HUD",nullptr,0);
     menu=XPLMCreateMenu("ToLiss HUD",XPLMFindPluginsMenu(),parentItem,nullptr,nullptr);
@@ -386,15 +403,13 @@ PLUGIN_API int XPluginStart(char* name,char* sig,char* desc) {
     controls.start(menu);
     char file[2048]{};
     XPLMGetPluginInfo(XPLMGetMyID(),nullptr,file,nullptr,nullptr);
-    auto dir=std::filesystem::path(file).parent_path().parent_path();
-    lr330=std::filesystem::exists(dir/"lr-a333.ini");
-    calibra=lr330 || std::filesystem::exists(dir/"calibra-a332.ini");
+    pluginDir=std::filesystem::u8path(file).parent_path().parent_path();
     {
         char root[2048]{};
         XPLMGetSystemPath(root);
         simRoot=std::filesystem::u8path(root);
     }
-    runways.load((dir/"runways.txt").string());
+    runways.load(pluginDir/"runways.txt");
     return 1;
 }
 PLUGIN_API int XPluginEnable() {
@@ -408,10 +423,22 @@ PLUGIN_API int XPluginEnable() {
     }
     lastFas={}; lastFasId.clear();
     avionics={};
+    char acfName[512]{}, acfPath[4096]{};
+    XPLMGetNthAircraftModel(0,acfName,acfPath);
+    const auto selection=detectProfile(pluginDir,acfName);
+    lr330=selection.profile==AircraftProfile::Laminar;
+    calibra=selection.profile!=AircraftProfile::ToLiss;
+    paneVersion=calibra ? installedPane(pluginDir.parent_path().parent_path()/"objects") : A330Pane::Original;
+    if (calibra) XPLMDebugString(paneVersion==A330Pane::V3 ? "[ToLissHUD] A330 pane v3\n" :
+        paneVersion==A330Pane::V2 ? "[ToLissHUD] A330 pane v2\n" :
+        "[ToLissHUD] Legacy A330 aperture (no revised glass)\n");
+    char source[160]{};
+    std::snprintf(source,sizeof source,"[ToLissHUD] Profile source: %s\n",selection.source);
+    XPLMDebugString(source);
     avionics.calibra=calibra;
-    if(lr330) XPLMDebugString("[ToLissHUD] v0.2 Laminar A330-300 profile\n");
+    if(lr330) XPLMDebugString("[ToLissHUD] v0.3 Laminar A330-300 profile\n");
     else if(calibra) XPLMDebugString("[ToLissHUD] Calibra A330-200 profile\n");
-    else XPLMDebugString("[ToLissHUD] v0.2 ToLiss A320 profile\n");
+    else XPLMDebugString("[ToLissHUD] v0.3 ToLiss A320 profile\n");
     stations={};
     aircraftMatrix=XPLMFindDataRef("sim/graphics/view/acf_matrix");
     viewType=XPLMFindDataRef("sim/graphics/view/view_type");

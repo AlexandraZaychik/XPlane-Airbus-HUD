@@ -141,7 +141,7 @@ def atlas(folder):
 
 # FBW's MSFS export uses clockwise indices, byte normals, interleaved buffers
 # and a cockpit coordinate system rotated 180 degrees about the vertical.
-SOURCE=Path(__file__).parent/'参考资料/fbw320-hud/A320_NEO_INTERIOR_LOD01.gltf'
+SOURCE=Path(__file__).parent/'third_party/fbw320-hud/A320_NEO_INTERIOR_LOD01.gltf'
 AXIS=np.array([-1.,1.,-1.])
 OFFSET=np.array([.07028,-1.4484,7.5608])
 ARM='ARM1_L'
@@ -150,7 +150,9 @@ FRAME='HUD_SCREEN_FRAME_L'
 PANE='HUD_SCREEN_L'
 
 class Interior:
-    def __init__(self):
+    def __init__(self,calibra=False):
+        self.mount=OFFSET+A330_SHIFT if calibra else OFFSET
+        self.calibra=calibra
         self.doc=json.loads(SOURCE.read_bytes())
         buf,=self.doc['buffers']
         if buf['uri']!=SOURCE.with_suffix('.bin').name: raise ValueError('Expected matching LOD01 buffer')
@@ -181,6 +183,10 @@ class Interior:
             pts=pts@rotation.T
             normals=normals@rotation.T
         pts=pts*scale+(self.position(name) if offset is None else offset)
+        if self.calibra and name==PANE:
+            # Extend along the tilted pane below its hinge, preserving thickness.
+            pts[:,2]-=.06993*pts[:,1]*(A330_HEIGHT-1)
+            pts[:,1]*=A330_HEIGHT
         ids=self.read(prim['indices']).ravel().astype(int)
         assert ids.max()<len(pts) and len(ids)%3==0
         if name==PANE:
@@ -210,12 +216,17 @@ class Interior:
         angles=-np.degrees(np.unwrap(2*np.arctan2(q[:,0],q[:,3])))
         # Only keep keys at changes of angular velocity.
         keys=[0,*list(np.flatnonzero(abs(np.diff(angles,2))>.01)+1),len(times)-1]
-        origin=self.position(name)+(OFFSET if name==ARM else 0)
+        origin=self.position(name)+(self.mount if name==ARM else 0)
         return ['ANIM_begin',translate(origin),'ANIM_rotate_begin 1 0 0 ToLissHUD/stow',
                 *(f'ANIM_rotate_key {times[i]/times[-1]:.6f} {angles[i]:.4f}' for i in keys),
                 'ANIM_rotate_end']
 
-# A332 attachment (ft) preserves the default captain eye-to-pane vector.
+# A339 deployed pane measures 242 x 207 mm, centre ~12 mm above eye.
+# Move the roof assembly only. Keep the controls on the glareshield.
+# v3: median of FCU, glareshield, overhead and throttle quadrant offsets
+# from v2 in cockpit axes (right/up/aft), in metres. Panel stays on its fascia.
+A330_SHIFT=np.array([-.037,.069,.073])
+A330_HEIGHT=1.15
 A332_MOUNT=(.04,1.06,19.45)
 A332_OFFSET=np.array(A332_MOUNT)*.3048
 # A330_int3.obj: centre between the inner lamp bezels. Follow the -18 deg
@@ -267,9 +278,9 @@ def panel(m,src,calibra=False):
 
 def generate(folder,calibra=False):
     atlas(folder)
-    src=Interior()
+    src=Interior(calibra)
     m=Mesh()
-    m.flush('ATTR_no_shadow','ANIM_begin',translate(OFFSET))
+    m.flush('ATTR_no_shadow','ANIM_begin',translate(src.mount))
     for part,col in [('BASE',DARK),('ROOF_MOUNT.',BLACK),('ROOF_MOUNT2',DARK),
                      ('PIVOT.',STEEL),('TIGHTLOCK',(.95,.15)),('PROJ_CASE',BODY),
                      ('PROJ_BOTTOM',DARK),('PROJ_PIVOTS',RIM),('PROJ_FLOOD_LIGHT',LIGHT),
@@ -293,7 +304,10 @@ def generate(folder,calibra=False):
     glass.flush()
     glass.flush('ANIM_end','ANIM_end')
     (folder/'ToLissHUD.obj').write_bytes(m.export())
-    (folder/'ToLissHUDGlass.obj').write_bytes(glass.export(True))
+    pane=glass.export(True)
+    if calibra:
+        pane=pane.replace(b'BLEND_GLASS\n',b'BLEND_GLASS\n# A330 pane v3\n')
+    (folder/'ToLissHUDGlass.obj').write_bytes(pane)
 
 def patch_cockpit(data,calibra=False):
     text=data.decode('latin1').replace('\r\n','\n')
@@ -308,7 +322,7 @@ def patch_cockpit(data,calibra=False):
         w,h,d={SWITCH_X:(.015,.023,.021),0:(.019,.019,.016),BUTTON_X:(.014,.014,.008)}[x]
         m.box(x,0,.005+d/2,w,h,d)
         m.flush(cmd,*(['ATTR_manip_wheel 0.060'] if x==0 else []))
-    src=Interior()
+    src=Interior(calibra)
     m.flush('ANIM_end',*src.joint(ARM),*src.joint(LOCK))
     m.box(0,0,0,.044,.057,.092)
     m.flush('ATTR_manip_command button ToLissHUD/stow_toggle Stow / deploy HUD')
@@ -339,6 +353,8 @@ def patch_a330(data,count):
         fields=dict(l[len(prefix):].split(' ',1) for l in text.splitlines() if l.startswith(prefix))
         assert len(fields)==13
         fields['_v10_att_file_stl']=file
+        # Use the tested A320 HUD glass attachment flags, not the A330 windshield's.
+        if file=='ToLissHUDGlass.obj': fields['_obj_flags']='32771'
         for axis,val in zip('xyz',A332_MOUNT):
             fields[f'_v10_att_{axis}_acf_prt_ref']=f'{val:.9f}'
         blocks.extend(f'P _obja/{index}/{key} {val}' for key,val in fields.items())
