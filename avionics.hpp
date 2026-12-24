@@ -133,6 +133,7 @@ struct Avionics {
             f.fmsApproach=phase==6 || mode("final_app_status")==1;
         }
         f.toliss=!calibra;
+        f.flsId=f.toliss && f.ls ? trim(layer("AirbusFBW/FLS1ID")) : "";
         if(calibra) {
             f.pitchOrder=number("sim/cockpit/autopilot/flight_director_pitch",absent);
             f.bankOrder=number("sim/cockpit/autopilot/flight_director_roll",absent);

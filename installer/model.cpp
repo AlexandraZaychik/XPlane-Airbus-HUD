@@ -18,12 +18,17 @@ using File = std::optional<std::string>;
 
 const fs::path acfPath = L"A330-200.acf";
 
-const std::array assets = {
+const std::array a330Assets = {
     L"objects/CalibraHUD.obj", L"objects/CalibraHUDGlass.obj",
     L"objects/CalibraHUD.png", L"objects/CalibraHUD_LIT.png",
 };
-constexpr std::string_view marker = "# CalibraHUD";
-constexpr std::array attachmentNames = {"CalibraHUD.obj", "CalibraHUDGlass.obj"};
+const std::array a320Assets = {
+    L"objects/ToLissHUD.obj", L"objects/ToLissHUDGlass.obj",
+    L"objects/ToLissHUD.png", L"objects/ToLissHUD_LIT.png",
+};
+constexpr std::array a330AttachmentNames = {"CalibraHUD.obj", "CalibraHUDGlass.obj"};
+constexpr std::array a320AttachmentNames = {"ToLissHUD.obj", "ToLissHUDGlass.obj"};
+constexpr std::array a320TemplateNames = {"panels_main.obj", "GlassInterior.obj"};
 
 std::string_view resource(unsigned id) {
     const auto entry = FindResourceW(nullptr, MAKEINTRESOURCEW(id), RT_RCDATA);
@@ -40,7 +45,8 @@ std::string unifiedBindings(std::string text) {
     return text;
 }
 
-std::string assetData(size_t i) {
+std::string assetData(size_t i, bool a320) {
+    if (a320) return std::string(resource((i < 2 ? 111 : 103) + static_cast<unsigned>(i)));
     return std::string(resource((i < 2 ? 107 : 103) + static_cast<unsigned>(i)));
 }
 
@@ -50,7 +56,7 @@ constexpr std::string_view v2Arm =
 // Reconstruct the exact v2 payload without shipping a second copy of the mesh.
 bool matchesV2(size_t i, std::string_view data) {
     if (i >= 2) return false;
-    auto mesh = assetData(i);
+    auto mesh = assetData(i, false);
     auto replace = [&](std::string_view from, std::string_view to) {
         auto pos = mesh.find(from);
         if (pos == mesh.npos) return false;
@@ -65,10 +71,19 @@ bool matchesV2(size_t i, std::string_view data) {
     return mesh == data;
 }
 
-bool knownAsset(size_t i, std::string_view data) {
+bool knownAsset(size_t i, std::string_view data, bool a320) {
+    if (a320) return data == assetData(i, true);
     const auto old = resource(103 + static_cast<unsigned>(i));
-    return data == old || data == assetData(i) ||
+    return data == old || data == assetData(i, false) ||
            (i < 2 && data == unifiedBindings(std::string(old))) || matchesV2(i,data);
+}
+
+void checkAsset(size_t i, const fs::path& path, const File& current, bool a320, bool chinese) {
+    if (!current || knownAsset(i, *current, a320)) return;
+    throw std::wstring(chinese ?
+        L"HUD 模型或贴图与安装器提供的版本不匹配，已保留现有文件。\n" :
+        L"The HUD model or texture does not match a version supplied by the installer. The existing file was kept.\n") +
+        path.wstring();
 }
 
 std::string textResource(unsigned id) {
@@ -121,16 +136,41 @@ std::string attachmentBlock(int first, std::string_view eol, bool legacy=false) 
     return block;
 }
 
+std::string a320AttachmentBlock(const std::array<std::vector<std::string>, 2>& templates,
+                                const std::array<int, 2>& sourceIds, int first,
+                                std::string_view eol, bool chinese) {
+    constexpr std::string_view prefix = "P _obja/";
+    constexpr std::string_view fileKey = "/_v10_att_file_stl ";
+    std::string block;
+    for (size_t i = 0; i < 2; ++i) {
+        check(sourceIds[i] >= 0 && templates[i].size() == 14, chinese);
+        const auto oldPrefix = std::string(prefix) + std::to_string(sourceIds[i]) + "/";
+        const auto newPrefix = std::string(prefix) + std::to_string(first + i) + "/";
+        for (auto row : templates[i]) {
+            check(row.starts_with(oldPrefix), chinese);
+            row.replace(0, oldPrefix.size(), newPrefix);
+            const auto key = row.find(fileKey);
+            if (key != std::string::npos) {
+                row.replace(key + fileKey.size(), std::string::npos, a320AttachmentNames[i]);
+            }
+            block.append(row).append(eol);
+        }
+    }
+    return block;
+}
+
 struct Aircraft {
     fs::path cockpit;
     bool installed = false;
 };
 
-Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
+Aircraft patchAcf(std::string& text, bool a320, bool remove, bool chinese) {
     Aircraft result;
     constexpr std::string_view field = "P _obja/count ";
     constexpr std::string_view prefix = "P _obja/";
     constexpr std::string_view file = "/_v10_att_file_stl ";
+    const auto& attachmentNames = a320 ? a320AttachmentNames : a330AttachmentNames;
+    const wchar_t* cockpitName = a320 ? L"cockpit_INN.obj" : L"A330_cockpit.obj";
     const auto pos = text.find(field);
     check(pos != text.npos && text.find(field, pos + 1) == text.npos, chinese);
     auto value = lineAt(text, pos).substr(field.size());
@@ -139,7 +179,8 @@ Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
     check(parsed.ec == std::errc{} && parsed.ptr == value.data()+value.size() &&
           count > 0 && count < 100000, chinese);
     std::vector<bool> seen(count);
-    std::array<int,2> hud{-1,-1};
+    std::array<int,2> hud{-1,-1}, sourceIds{-1,-1};
+    std::array<std::vector<std::string>, 2> templates;
     std::string clean;
     const auto eol = lineEnding(text);
     // Discover mounts before renumbering any entries.
@@ -171,19 +212,40 @@ Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
                 check(hud[i] == -1, chinese);
                 hud[i] = id;
             }
+            if (a320 && name == a320TemplateNames[i]) {
+                check(sourceIds[i] == -1, chinese);
+                sourceIds[i] = id;
+            }
         }
         fs::path path = fs::u8path(name.begin(), name.end());
-        if (_wcsicmp(path.filename().c_str(), L"A330_cockpit.obj") == 0) {
-            check(result.cockpit.empty() && !path.has_root_path() &&
-                  std::find(path.begin(), path.end(), fs::path("..")) == path.end(), chinese);
-            result.cockpit = L"objects" / path;
+        if (_wcsicmp(path.filename().c_str(), cockpitName) == 0) {
+            check(result.cockpit.empty() && !path.has_root_path(), chinese);
+            if (a320) {
+                result.cockpit = (fs::path(L"objects") / path).lexically_normal();
+                check(!result.cockpit.empty() && *result.cockpit.begin() != L"..", chinese);
+            } else {
+                check(std::find(path.begin(), path.end(), fs::path("..")) == path.end(), chinese);
+                result.cockpit = L"objects" / path;
+            }
         }
     });
+    if (a320) {
+        visit([&](size_t, size_t, std::string_view line, int id) {
+            if (id < 0) return;
+            for (int i = 0; i < 2; ++i) {
+                if (id == sourceIds[i]) templates[i].emplace_back(line);
+            }
+        });
+    }
     check(!result.cockpit.empty() && std::count(seen.begin(), seen.end(), true) == count, chinese);
     result.installed = hud[0] >= 0 || hud[1] >= 0;
     if (!result.installed) {
-        if (!remove) text.replace(pos, field.size()+value.size(),
-            attachmentBlock(count, eol) + std::string(field) + std::to_string(count+2));
+        if (!remove) {
+            const auto block = a320 ? a320AttachmentBlock(templates, sourceIds, count, eol, chinese)
+                                    : attachmentBlock(count, eol);
+            text.replace(pos, field.size()+value.size(),
+                block + std::string(field) + std::to_string(count+2));
+        }
         return result;
     }
     check(hud[0] >= 0 && hud[1] == hud[0]+1, chinese);
@@ -197,9 +259,10 @@ Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
             clean.append(prefix).append(std::to_string(id-2)).append(text, at+slash, next-at-slash);
         } else clean.append(text, at, next-at);
     });
-    const auto desired = attachmentBlock(hud[0], eol);
+    const auto desired = a320 ? a320AttachmentBlock(templates, sourceIds, hud[0], eol, chinese)
+                              : attachmentBlock(hud[0], eol);
     if (owned != desired) {
-        check(owned == attachmentBlock(hud[0], eol, true), chinese);
+        check(!a320 && owned == attachmentBlock(hud[0], eol, true), chinese);
         if (!remove) {
             const auto oldFlags = "P _obja/" + std::to_string(hud[1]) + "/_obj_flags 8195";
             const auto offset = text.find(oldFlags);
@@ -211,7 +274,8 @@ Aircraft patchAcf(std::string& text, bool remove, bool chinese) {
     return result;
 }
 
-void patchCockpit(std::string& text, bool installed, bool remove, bool chinese) {
+void patchCockpit(std::string& text, bool a320, bool installed, bool remove, bool chinese) {
+    const std::string_view marker = a320 ? "# ToLissHUD" : "# CalibraHUD";
     check((text.find(marker) != text.npos) == installed, chinese);
     if (!installed) check(text.find("CalibraHUD/") == text.npos && text.find("ToLissHUD/") == text.npos, chinese);
     if (!installed && remove) return;
@@ -287,17 +351,40 @@ void patchCockpit(std::string& text, bool installed, bool remove, bool chinese) 
     }
     const auto previousCommands = unifiedBindings(commands);
     auto updatedCommands = previousCommands;
-    const auto arm = updatedCommands.find("ANIM_trans -0.3498581 ");
-    check(arm != std::string::npos, chinese);
-    updatedCommands.replace(arm, updatedCommands.find_first_of("\r\n",arm)-arm,resource(110));
+    if (a320) {
+        auto replaceOnce = [&](std::string_view from, std::string_view to) {
+            const auto at = updatedCommands.find(from);
+            check(at != std::string::npos, chinese);
+            updatedCommands.replace(at, from.size(), to);
+        };
+        const std::string sep(eol);
+        replaceOnce(sep + "# CalibraHUD" + sep + "ANIM_begin" + sep +
+                    "ANIM_trans 0.0121920 0.3230880 5.9283600 0.0121920 0.3230880 5.9283600" + sep,
+                    sep + "# ToLissHUD" + sep);
+        replaceOnce("ANIM_trans -0.4862920 0.5076620 -4.0180725 -0.4862920 0.5076620 -4.0180725",
+                    "ANIM_trans -0.5180000 0.3750000 -4.4100000 -0.5180000 0.3750000 -4.4100000");
+        const auto tail = "ATTR_draw_enable" + sep + "ANIM_end" + sep;
+        check(updatedCommands.ends_with(tail), chinese);
+        updatedCommands.resize(updatedCommands.size() - (sep.size() + 8));
+    } else {
+        const auto arm = updatedCommands.find("ANIM_trans -0.3498581 ");
+        check(arm != std::string::npos, chinese);
+        updatedCommands.replace(arm, updatedCommands.find_first_of("\r\n",arm)-arm,resource(110));
+    }
     const auto original = std::string(lineAt(text, countsAt));
-    const auto header = "# CalibraHUD counts ";
+    const std::string header = a320 ? "# ToLissHUD counts " : "# CalibraHUD counts ";
     if (installed) {
-        auto v2Commands = previousCommands;
-        v2Commands.replace(arm,v2Commands.find_first_of("\r\n",arm)-arm,v2Arm);
-        if (text.find(updatedCommands) != text.npos) commands = updatedCommands;
-        else if (text.find(v2Commands) != text.npos) commands = v2Commands;
-        else if (text.find(previousCommands) != text.npos) commands = previousCommands;
+        if (a320) {
+            commands = updatedCommands;
+        } else {
+            const auto arm = previousCommands.find("ANIM_trans -0.3498581 ");
+            check(arm != std::string::npos, chinese);
+            auto v2Commands = previousCommands;
+            v2Commands.replace(arm,v2Commands.find_first_of("\r\n",arm)-arm,v2Arm);
+            if (text.find(updatedCommands) != text.npos) commands = updatedCommands;
+            else if (text.find(v2Commands) != text.npos) commands = v2Commands;
+            else if (text.find(previousCommands) != text.npos) commands = previousCommands;
+        }
         auto cmd = text.find(commands);
         check(firstIndex >= newVertices.size() && indexEnd >= newIndices.size() &&
               text.compare(firstIndex-newVertices.size(), newVertices.size(), newVertices) == 0 &&
@@ -416,68 +503,114 @@ void applyHud(const fs::path& folder, Action action, bool chinese) {
             L"Could not open the aircraft folder for writing.\n") + root.wstring();
     }
     const auto lr = root / L"A330.acf";
-    check(fs::is_regular_file(lr) != fs::is_regular_file(root / acfPath), chinese);
-    const auto acf = fs::is_regular_file(lr) ? lr : root / acfPath;
+    const auto a332 = root / acfPath;
+    const bool hasLr = fs::is_regular_file(lr);
+    const bool hasA332 = fs::is_regular_file(a332);
+    std::vector<fs::path> acfs;
+    for (const auto& name : {L"a320.acf", L"a320_StdDef.acf"}) {
+        const auto path = root / name;
+        if (fs::is_regular_file(path)) acfs.push_back(path);
+    }
+    const bool a320 = !acfs.empty();
+    check((hasLr + hasA332 + a320) == 1, chinese);
+    if (!a320) acfs.push_back(hasLr ? lr : a332);
+    const auto& assets = a320 ? a320Assets : a330Assets;
     const auto backup = [](fs::path path) { return path.concat(L".hud_backup"); };
+    const auto checkCockpit = [&](const fs::path& relativePath) {
+        const auto cockpit = root / relativePath;
+        if (!a320) {
+            const auto relative = fs::relative(cockpit, root / L"objects");
+            check(!relative.empty() && *relative.begin() != L"..", chinese);
+        } else {
+            const auto relative = fs::relative(cockpit, root);
+            check(!relative.empty() && *relative.begin() != L"..", chinese);
+        }
+        return cockpit;
+    };
     if (action == Action::Restore) {
-        auto original = read(backup(acf), chinese);
-        if (!original) throw std::wstring(chinese ? L"未找到 HUD 备份。" : L"No HUD backup found.");
-        const auto saved = patchAcf(*original, true, chinese);
-        check(!saved.installed, chinese);
-        const auto cockpit = root / saved.cockpit;
-        const auto relative = fs::relative(cockpit, root / L"objects");
-        check(!relative.empty() && *relative.begin() != L"..", chinese);
+        std::vector<std::pair<fs::path, std::string>> originals;
+        fs::path cockpitRel;
+        for (const auto& acf : acfs) {
+            auto original = read(backup(acf), chinese);
+            if (!original) throw std::wstring(chinese ? L"未找到 HUD 备份。" : L"No HUD backup found.");
+            const auto saved = patchAcf(*original, a320, true, chinese);
+            check(!saved.installed, chinese);
+            if (cockpitRel.empty()) cockpitRel = saved.cockpit;
+            else check(cockpitRel == saved.cockpit, chinese);
+            originals.emplace_back(acf, std::move(*original));
+        }
+        const auto cockpit = checkCockpit(cockpitRel);
         auto mesh = read(backup(cockpit), chinese, true);
-        patchCockpit(*mesh, false, true, chinese);
+        patchCockpit(*mesh, a320, false, true, chinese);
         std::vector<Change> changes;
         for (size_t i = 0; i < assets.size(); ++i) {
             auto path = root / assets[i];
             auto current = read(path, chinese);
-            check(!current || knownAsset(i,*current), chinese);
+            checkAsset(i, path, current, a320, chinese);
             changes.push_back({path, std::move(current), std::nullopt});
         }
         changes.push_back({cockpit, read(cockpit, chinese), std::move(mesh)});
-        changes.push_back({acf, read(acf, chinese), std::move(original)});
+        for (auto& [acf, original] : originals) {
+            changes.push_back({acf, read(acf, chinese), std::move(original)});
+        }
         writeChanges(changes, chinese);
         return;
     }
-    auto aircraft = read(acf, chinese, true);
-    check(aircraft->find("ToLissHUD.obj") == std::string::npos, chinese);
-    auto updated = *aircraft;
-    const auto state = patchAcf(updated, remove, chinese);
-    const auto cockpit = root / state.cockpit;
-    const auto relative = fs::relative(cockpit, root / L"objects");
-    check(!relative.empty() && *relative.begin() != L"..", chinese);
+    std::vector<Change> acfChanges;
+    std::vector<Change> acfBackups;
+    fs::path cockpitRel;
+    bool installed = false;
+    for (size_t idx = 0; idx < acfs.size(); ++idx) {
+        const auto& acf = acfs[idx];
+        auto aircraft = read(acf, chinese, true);
+        check(aircraft->find(a320 ? "CalibraHUD.obj" : "ToLissHUD.obj") == std::string::npos, chinese);
+        auto updated = *aircraft;
+        const auto state = patchAcf(updated, a320, remove, chinese);
+        if (idx == 0) {
+            cockpitRel = state.cockpit;
+            installed = state.installed;
+        } else {
+            check(cockpitRel == state.cockpit && installed == state.installed, chinese);
+        }
+        if (!remove && !installed) acfBackups.push_back({backup(acf), std::nullopt, aircraft});
+        acfChanges.push_back({acf, std::move(aircraft), std::move(updated)});
+    }
+    const auto cockpit = checkCockpit(cockpitRel);
     auto model = read(cockpit, chinese, true);
     auto patched = *model;
-    const bool legacy = state.installed && model->find("# CalibraHUD counts ") == model->npos;
-    patchCockpit(patched, state.installed, remove, chinese);
-    if (remove && !state.installed) return;
+    const bool legacy = !a320 && installed && model->find("# CalibraHUD counts ") == model->npos;
+    patchCockpit(patched, a320, installed, remove, chinese);
+    if (remove && !installed) return;
 
     std::vector<Change> changes;
     for (size_t i = 0; i < assets.size(); ++i) {
         const auto path = root / assets[i];
         auto current = read(path, chinese);
-        auto expected = assetData(i);
-        check(!current || (state.installed && knownAsset(i,*current)), chinese);
+        // An aircraft update can replace both patched aircraft files and leave our assets behind.
+        checkAsset(i, path, current, a320, chinese);
         File next;
-        if (!remove) next = std::move(expected);
+        if (!remove) next = assetData(i, a320);
         else if (legacy) next = read(fs::path(path).concat(L".hud_backup"), chinese);
         changes.push_back({path, std::move(current), std::move(next)});
     }
-    if (!remove && !state.installed) {
+    if (!remove && !installed) {
         // Keep the first clean pair across reinstalls and removals.
-        auto savedAcf = read(backup(acf), chinese);
+        bool hasAny = false, hasAll = true;
+        for (const auto& entry : acfBackups) {
+            auto saved = read(entry.path, chinese);
+            hasAny = hasAny || saved.has_value();
+            hasAll = hasAll && saved.has_value();
+        }
         auto savedMesh = read(backup(cockpit), chinese);
-        check(savedAcf.has_value() == savedMesh.has_value(), chinese);
-        if (!savedAcf) {
-            changes.insert(changes.begin(), {
-                {backup(acf), std::nullopt, aircraft},
-                {backup(cockpit), std::nullopt, model}
-            });
+        hasAny = hasAny || savedMesh.has_value();
+        hasAll = hasAll && savedMesh.has_value();
+        check(hasAny == hasAll, chinese);
+        if (!hasAny) {
+            changes.insert(changes.begin(), acfBackups.begin(), acfBackups.end());
+            changes.insert(changes.begin() + acfBackups.size(), {backup(cockpit), std::nullopt, model});
         }
     }
     changes.push_back({cockpit, std::move(model), std::move(patched)});
-    changes.push_back({acf, std::move(aircraft), std::move(updated)});
+    changes.insert(changes.end(), acfChanges.begin(), acfChanges.end());
     writeChanges(changes, chinese);
 }

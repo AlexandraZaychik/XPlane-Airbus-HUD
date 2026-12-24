@@ -9,7 +9,7 @@
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
-constexpr wchar_t title[] = L"Calibra / Laminar A330  ·  HUD v0.3";
+constexpr wchar_t title[] = L"ToLiss A320 / LR A333 / Calibra A332  ·  HUD v0.3";
 constexpr UINT finished = WM_APP + 1;
 enum ControlId { editId = 100, browseId, installId, removeId, restoreId, languageId };
 
@@ -53,7 +53,8 @@ void browse() {
     DWORD options = 0;
     dialog->GetOptions(&options);
     dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    dialog->SetTitle(tr(L"选择 Calibra / Laminar A330 机模目录", L"Select the Calibra / Laminar A330 aircraft folder"));
+    dialog->SetTitle(tr(L"选择 ToLiss A320 / LR A333 / Calibra A332 机模目录",
+        L"Select the ToLiss A320 / LR A333 / Calibra A332 aircraft folder"));
     dialog->SetOkButtonLabel(tr(L"选择文件夹", L"Select Folder"));
 
     IShellItem* start = nullptr;
@@ -169,7 +170,7 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR, int show) {
     RegisterClassW(&type);
     const auto scale = [](int value) { return MulDiv(value, GetDpiForSystem(), 96); };
     const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT bounds{0, 0, scale(580), scale(312)};
+    RECT bounds{0, 0, scale(580), scale(334)};
     AdjustWindowRect(&bounds, style, FALSE);
     const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
     RECT screen{};
@@ -194,15 +195,15 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR, int show) {
         return child;
     };
     supported = control(L"STATIC", 0, 22, 20, 400, 24);
-    SetWindowTextW(control(L"STATIC", 0, 22, 50, 96, 50), L"LR\r\nCalibra");
-    SetWindowTextW(control(L"STATIC", 0, 120, 50, 280, 50), L"A330-300\r\nA330-200");
-    label = control(L"STATIC", 0, 22, 110, 536, 24);
-    pathBox = control(L"EDIT", editId, 22, 142, 420, 32, ES_AUTOHSCROLL);
-    browseButton = control(L"BUTTON", browseId, 452, 141, 106, 34);
-    statusLine = control(L"STATIC", 0, 22, 190, 536, 58);
-    installButton = control(L"BUTTON", installId, 22, 253, 170, 37, BS_DEFPUSHBUTTON);
-    removeButton = control(L"BUTTON", removeId, 205, 253, 170, 37);
-    restoreButton = control(L"BUTTON", restoreId, 388, 253, 170, 37);
+    SetWindowTextW(control(L"STATIC", 0, 22, 50, 96, 72), L"ToLiss\r\nLR\r\nCalibra");
+    SetWindowTextW(control(L"STATIC", 0, 120, 50, 280, 72), L"A320\r\nA333\r\nA332");
+    label = control(L"STATIC", 0, 22, 132, 536, 24);
+    pathBox = control(L"EDIT", editId, 22, 164, 420, 32, ES_AUTOHSCROLL);
+    browseButton = control(L"BUTTON", browseId, 452, 163, 106, 34);
+    statusLine = control(L"STATIC", 0, 22, 212, 536, 58);
+    installButton = control(L"BUTTON", installId, 22, 275, 170, 37, BS_DEFPUSHBUTTON);
+    removeButton = control(L"BUTTON", removeId, 205, 275, 170, 37);
+    restoreButton = control(L"BUTTON", restoreId, 388, 275, 170, 37);
     languageButton = control(L"BUTTON", languageId, 452, 16, 106, 32);
     refresh();
 

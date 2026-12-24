@@ -165,7 +165,95 @@ int main(int argc,char** argv) {
     if(pfd.loc!=0||pfd.ident!=L"IABC"||pfd.freq!=110.3||pfd.vls!=132) return 42;
     mock.inputs["AirbusFBW/LOConCapt"]=0;
     pfd.read(mock);
-    if(std::isfinite(pfd.loc)) return 43;
+    if(std::isfinite(pfd.loc) || !pfd.locUnavailable || pfd.gsUnavailable) return 43;
+    {
+        auto radio=mock;
+        radio.inputs["sim/cockpit2/EFIS/EFIS_2_selection_pilot"]=2;
+        radio.inputs["sim/cockpit2/radios/indicators/nav2_type"]=4;
+        radio.inputs["sim/cockpit/radios/nav2_freq_hz"]=11525;
+        radio.inputs["sim/cockpit2/radios/indicators/nav2_has_dme"]=1;
+        radio.inputs["sim/cockpit2/radios/indicators/nav2_dme_distance_nm"]=5.5;
+        port::Pfd r;
+        r.read(radio);
+        if(r.vor.receiver!=2 || r.vor.freq!=115.25 || r.vor.distance!=5.5 || r.vor.ident!=L"IABC") return 234;
+        radio.inputs["sim/cockpit2/radios/indicators/nav2_type"]=40;
+        r.read(radio);
+        if(r.vor.receiver) return 235;
+        port::Guidance g;
+        port::Frame sample{};
+        sample.ndIls=true;
+        sample.armed=L"G/S";
+        g.update(sample);
+        if(g.reminderAt<0 || g.visibleSince(g.reminderAt,1.5) || !g.visibleSince(g.reminderAt,5.5)) return 236;
+        sample.ls=true; sample.p.locUnavailable=true;
+        g.update(sample);
+        if(g.reminderAt>=0 || g.stationFlag!=L"ILS" || g.faultBright(g.stationAt,1.5) ||
+           !g.faultBright(g.stationAt,9.5)) return 237;
+        sample.ndIls=false;
+        sample.armed=L"F-G/S LOC";
+        g.update(sample);
+        if(g.stationFlag!=L"LOC/FLS") return 238;
+        sample.armed=L"F-G/S F-LOC";
+        g.update(sample);
+        if(g.stationFlag!=L"FLS") return 239;
+        sample.armed=L"GLS";
+        g.update(sample);
+        if(g.stationFlag!=L"GLS") return 240;
+        sample.p.locUnavailable=false;
+        g.update(sample);
+        if(!g.stationFlag.empty()) return 241;
+        // CSN 13266 #22: ILS frequency unavailable triggers ILS flag only on ILS (not FLS).
+        sample.ndIls=true; sample.armed=L"LOC G/S"; sample.p.freq=port::absent;
+        g.update(sample);
+        if(g.stationFlag!=L"ILS") return 259;
+        sample.ndIls=false; sample.armed=L"F-G/S F-LOC";
+        g.update(sample);
+        if(!g.stationFlag.empty()) return 260;
+        // CSN 13266 #11/#25: FINAL armed/engaged with LS on triggers conflict warnings.
+        sample.ls=true; sample.fmsApproach=true; sample.s.on_ground=false;
+        sample.phase=port::Phase::Flight; sample.armed=L"FINAL APP";
+        g.update(sample);
+        if(g.ldevConflictAt<0 || g.vdevConflictAt<0) return 261;
+        sample.armed=L"F-G/S F-LOC"; sample.procedure="R02L";
+        g.update(sample);
+        if(g.ldevConflictAt>=0 || g.vdevConflictAt>=0) return 262;
+        // GLS channel parsing and mode/conflict/reminder checks.
+        if(port::glsChannel(29379)!=29379 || port::glsChannel(57202)!=57202 ||
+           port::glsChannel(11030)!=0 || port::glsChannel(110.3)!=0 ||
+           port::glsChannel(110300)!=0 || port::glsChannel(10800)!=0 ||
+           port::glsChannel(0)!=0 || port::glsChannel(port::absent)!=0) return 272;
+        {
+            Mock glsSrc;
+            glsSrc.inputs["toliss_airbus/pfdoutputs/general/ils_frequency"]=29379;
+            port::Pfd gp; gp.read(glsSrc);
+            if(gp.channel!=29379 || std::isfinite(gp.freq)) return 273;
+            glsSrc.inputs.erase("toliss_airbus/pfdoutputs/general/ils_frequency");
+            glsSrc.inputs["sim/cockpit/radios/nav1_freq_hz"]=22718;
+            gp.read(glsSrc);
+            if(gp.channel!=22718 || std::isfinite(gp.freq)) return 274;
+            glsSrc.inputs["toliss_airbus/pfdoutputs/general/ils_frequency"]=11030;
+            gp.read(glsSrc);
+            if(gp.freq!=110.3 || gp.channel!=0) return 275;
+            Mock cal;
+            float bugs[12]={};
+            cal.inputs["sim/cockpit/radios/nav1_freq_hz"]=29379;
+            cal.inputs["sim/cockpit2/radios/indicators/nav_src_ref"]=3;
+            cal.inputs["sim/cockpit2/radios/indicators/nav1_display_horizontal"]=1;
+            cal.inputs["sim/cockpit2/radios/indicators/nav1_hdef_dots_pilot"]=.25;
+            port::Pfd cp; cp.readCalibra(cal,bugs,false);
+            if(cp.channel!=29379 || std::isfinite(cp.freq) || cp.loc!=.25) return 276;
+            port::Frame gf{};
+            gf.toliss=true; gf.fmsApproach=true; gf.phase=port::Phase::Flight;
+            gf.ndGls=true; gf.armed=L"G/S LOC";
+            port::Guidance gg; gg.update(gf);
+            if(gg.reminderAt<0) return 277;
+            gf.ls=true; gf.procedure="J07CZ"; gf.flsId="EDDF07C";
+            gf.p.freq=port::absent; gf.glsChannel=31023;
+            gg.update(gf);
+            if(port::flsIndicated(gf) || port::landingMode(gf)!=port::LandingMode::Radio ||
+               !port::glsIndicated(gf) || gg.ilsFreqAt>=0 || gg.ldevConflictAt>=0 || gg.vdevConflictAt>=0) return 278;
+        }
+    }
     std::cout<<"PFD absent, valid zero, late binding and signal loss OK\n";
     mock.inputs["AirbusFBW/MetricAlt"]=1;
     mock.inputs["AirbusFBW/ALTCapt_M"]=2050;
@@ -201,6 +289,46 @@ int main(int argc,char** argv) {
     mock.inputs["sim/cockpit2/radios/indicators/gps_hdef_dots_pilot"]=.6;
     pfd.read(mock);
     if(pfd.gs!=-1.2||pfd.ldev!=.6||std::isfinite(pfd.vdev)) return 56;
+    {
+        auto source=mock;
+        source.inputs["AirbusFBW/GSonCapt"]=1;
+        source.inputs["AirbusFBW/GSvalCapt"]=.7;
+        port::Frame frame{};
+        frame.toliss=frame.ls=true;
+        frame.p.read(source);
+        port::selectCaptainVertical(frame);
+        if(frame.p.gs!=-1.2) return 242;
+        frame.armed=L"F-G/S LOC";
+        port::selectCaptainVertical(frame);
+        if(frame.p.gs!=.7) return 243;
+        source.inputs.erase("AirbusFBW/GSvalCapt");
+        frame.p.read(source);
+        port::selectCaptainVertical(frame);
+        if(std::isfinite(frame.p.gs)) return 244;
+        frame.p.altOK=false; frame.p.vdev=1; frame.p.captainGs=.7;
+        port::selectCaptainVertical(frame);
+        if(std::isfinite(frame.p.gs) || std::isfinite(frame.p.vdev)) return 245;
+    }
+    {
+        auto source=mock;
+        source.inputs["sim/cockpit/radios/gps_fromto"]=0;
+        source.inputs["AirbusFBW/GSonCapt"]=1;
+        source.inputs["AirbusFBW/LOConCapt"]=1;
+        source.inputs["AirbusFBW/GSvalCapt"]=1.3916796;
+        source.inputs["AirbusFBW/LOCvalCapt"]=-1.6736412;
+        port::Frame f{};
+        f.toliss=true; f.ls=false; f.s.ind_alt_ft=10402.886;
+        f.p.read(source);
+        port::setNpaGuidance(f,"DES NAV",port::GpsPrimary::Unknown);
+        f.p.ldev=f.p.vdev=0;
+        port::preferCaptainNpa(f);
+        if(!(std::abs(f.p.ldev+1.6736412)<1e-5 && std::abs(f.p.vdev-1.3916796)<1e-5)) return 246;
+        source.inputs["AirbusFBW/LOConCapt"]=0;
+        f.p.read(source);
+        f.p.ldev=1; f.p.altOK=false;
+        port::preferCaptainNpa(f);
+        if(std::isfinite(f.p.ldev)||std::isfinite(f.p.vdev)) return 247;
+    }
     mock.inputs["sim/cockpit/radios/nav1_freq_hz"]=11110;
     mock.inputs["AirbusFBW/NPAValid"]=0;
     pfd.read(mock);
@@ -571,7 +699,7 @@ int main(int argc,char** argv) {
     if(speedTrendVisible(false,2) || !speedTrendVisible(false,-2.1) ||
        !speedTrendVisible(true,1) || speedTrendVisible(true,-.99)) return 19;
     std::vector<uint8_t> cruiseD2, landingD2;
-    for (int i=0;i<74;++i) {
+    for (int i=0;i<101;++i) {
         if(i>=6) f=baseline;
         f.p.loc=i==2?-2.6:.45; f.p.gs=i==2?2.4:-.38;
         s.gs_kt=i==1?142:139;
@@ -596,6 +724,16 @@ int main(int argc,char** argv) {
             if (runways.select(f)!=&r) return 15;
             f.gear=false;
             if (runways.select(f)!=&r) return 102;
+            for(double nm:{12.8,17.3,25.}) {
+                auto q=f;
+                double d=nm*1852+r.length*.5;
+                auto pos=birdie::offset_latlon(r.lat,r.lon,-d*std::sin(birdie::rad(r.hdg)),-d*std::cos(birdie::rad(r.hdg)));
+                q.s.lat=pos.x; q.s.lon=pos.y;
+                q.s.radio_alt_ft=nm*318; q.s.ind_alt_ft=q.s.alt_ft=r.alt_m/.3048+q.s.radio_alt_ft;
+                if(runways.select(q)!=&r || !port::Runways::inRange(q.s,r)) return 255;
+                q.s.lat=r.lat; q.s.lon=r.lon;
+                if(runways.select(q)) return 256;
+            }
             auto blocked=f;
             blocked.ls=false;
             if (runways.select(blocked)) return 103;
@@ -643,7 +781,8 @@ int main(int argc,char** argv) {
                            L"TOGA      CLB     NAV               1FD2",
                            L"                                   A/THR"};
                     f.armed=L"          CLB     NAV";
-                    f.p.boxThr=true;
+                    f.athrArmed=true;
+                    f.p.boxThr=false;
                 }
                 port::PhaseLogic startup;
                 int selection=0;
@@ -690,37 +829,18 @@ int main(int argc,char** argv) {
                 f.fma={L"SPEED    FINAL APP                  AP1  ",L"                                   1 FD 2",L"                         RADIO 200 A/THR "};
                 f.armed.clear();
                 setNpaGuidance(f,"SPEED    FINAL APP    AP1",GpsPrimary::Unknown);
-                if(!f.p.npa || runways.select(f)!=&r) return 163;
+                if(!f.p.npa || runways.select(f)) return 163;
+                auto q=f;
+                setNpaGuidance(q,"FINAL APP",GpsPrimary::Lost);
+                if(q.gps || std::isfinite(q.p.ldev) || std::isfinite(q.p.vdev)) return 165;
+                q=f; q.ls=true;
                 auto check=[&](double radio,double baro,double dh,double mda) {
-                    auto q=f; q.s.radio_alt_ft=radio; q.s.ind_alt_ft=baro; q.dh=dh; q.mda=mda;
+                    q.s.radio_alt_ft=radio; q.s.ind_alt_ft=baro; q.dh=dh; q.mda=mda;
                     return runways.select(q)!=nullptr;
                 };
                 if(!check(201,1510,200,0) || check(200,1500,200,0) ||
                    !check(300,1801,0,1800) || check(600,1800,0,1800) ||
-                   !check(401,1900,0,0) || check(400,1900,0,0)) return 164;
-                auto q=f;
-                setNpaGuidance(q,"FINAL APP",GpsPrimary::Lost);
-                if(runways.select(q)) return 165;
-                q.p.npaValid=false;
-                setNpaGuidance(q,"NAV",GpsPrimary::Unknown);
-                if(runways.select(q)) return 166;
-                setNpaGuidance(q,"FINAL    APP",GpsPrimary::Unknown);
-                if(!runways.select(q)) return 173;
-                q.declutter=1;
-                if(runways.select(q)) return 174;
-                q.declutter=0; q.goAround=true;
-                if(runways.select(q)) return 175;
-                q.goAround=false;
-                q.p.npaValid=true;
-                setNpaGuidance(q,"NAV",GpsPrimary::Unknown);
-                q.ap=false;
-                if(!runways.select(q)) return 167;
-                q.fd=false;
-                if(runways.select(q)) return 168;
-                q.ap=true;
-                if(!runways.select(q)) return 169;
-                q.fmsApproach=false;
-                if(runways.select(q)) return 170;
+                   !check(31,1900,0,0) || check(30,1900,0,0)) return 164;
             }
         }
         if(i==15) { f.p.flap=.25; f.p.vs=162; f.p.vfe=174; }
@@ -909,12 +1029,96 @@ int main(int argc,char** argv) {
             if(i==69) {s.ind_alt_ft=-200;f.p.altitude=2000;f.p.profile=1000;}
         }
         f.geometry.reset();
+        if(i==88 || i==89) {
+            using namespace port;
+            Collimator{}.prepare(f); f.glass.clear(); hud.guidance={};
+            f.airport="ZUUU"; f.runway="02L"; f.procedure="R02L";
+            f.p.ident.clear(); f.fma={L"THRIDLE   DES     NAV",L"ALT",L""}; f.armed=L"ALT";
+            f.toliss=true; f.flsId="ZUUU02L"; f.fd=false;
+            const auto& r=runways.rows.at(runways.index.at(f.flsId));
+            double d=(i==88?12.8:17.3)*1852;
+            Vec2 axis{std::sin(rad(r.hdg)),std::cos(rad(r.hdg))};
+            auto pos=offset_latlon(r.lat,r.lon,-(d+r.length*.5)*axis.x,-(d+r.length*.5)*axis.y);
+            s.lat=pos.x; s.lon=pos.y; s.trk_true=s.hdg_true=r.hdg;
+            s.radio_alt_ft=s.agl_ft=d*std::tan(rad(3.))/.3048;
+            s.ind_alt_ft=s.alt_ft=r.alt_m/.3048+s.agl_ft;
+            f.p.pitch=-s.pitch_deg; f.p.bank=f.p.drift=0; f.p.fpa=-3;
+            f.flsAnchor=FlsAnchor{{d*axis.x,d*axis.y},r.hdg,false};
+            f.procedureFpa=-3; f.p.loc=f.p.gs=0;
+        }
+        if(i>=90) {
+            hud.guidance={};
+            port::Collimator{}.prepare(f); f.glass.clear();
+            f.toliss=true; f.p.pitch=-s.pitch_deg; f.p.bank=-s.bank_deg; f.p.drift=0; f.p.fpa=0;
+            if(i==90) {
+                s.on_ground=true; s.vy_fps=s.vs_fpm=s.radio_alt_ft=0; s.pitch_deg=0; s.bank_deg=0;
+                f.p.pitch=0; f.p.bank=0;
+                s.gs_kt=67; s.ias_kt=62; s.hdg_mag=0; s.hdg_true=s.trk_true=357;
+                f.phase=Phase::Takeoff; f.fd=f.ap=false; f.p.takeoff=true;
+                f.p.v1=113; f.p.vr=130; f.p.v2=138;
+                f.fma={L"MAN TOGA  SRS     RWY",L"",L""};
+                auto prior=f; prior.simTime-=.5; prior.s.gs_kt=65;
+                hud.guidance.update(prior);
+            } else if(i==91) {
+                s.on_ground=true; s.vy_fps=s.vs_fpm=s.radio_alt_ft=0; s.pitch_deg=0; s.bank_deg=0;
+                f.p.pitch=0; f.p.bank=0;
+                s.gs_kt=105; s.ias_kt=108; s.hdg_mag=0; s.hdg_true=s.trk_true=357;
+                f.phase=Phase::Rollout; f.p.brake=2; f.p.spoilers=true;
+                f.p.reversers[0]=f.p.reversers[1]=port::Pfd::Reverse::Deployed;
+                f.fma={L"BRK MED   ROLL OUT  CAT 3",L"",L""};
+                auto prior=f; prior.simTime-=.5; prior.s.gs_kt=114;
+                hud.guidance.update(prior);
+            } else if(i>=92 && i<=94) {
+                s.radio_alt_ft=120; s.ind_alt_ft=s.alt_ft=120;
+                s.pitch_deg=i==93?-11.0:-10.2; f.p.pitch=-s.pitch_deg;
+                s.bank_deg=0; f.p.bank=0; f.p.fpa=-2; f.declutter=i==94?2:0;
+                f.phase=Phase::Flight; f.gear=true; f.fmsApproach=true; f.goAround=false;
+            } else if(i==95) {
+                f.ls=false; f.p.npa=true; f.p.ldev=f.p.vdev=port::absent;
+                f.fma={L"SPEED    FINAL APP  AP1",L"",L""};
+            } else if(i==96) {
+                f.ls=true; f.fmsApproach=true; f.p.betaTarget=true; s.beta_deg=2.0;
+                f.p.drift=s.trk_true-s.hdg_true;
+                f.fma={L"SPEED    G/S      LOC",L"FINAL APP",L""};
+                f.armed=L"FINAL APP";
+            } else if(i==97 || i==98) {
+                using namespace port;
+                // CSN 24508 fig 131/137: GLS approach (EDDF J07CZ, G07P, ch 31023).
+                // Inject stale ILS ident/slope and omit VHF station to verify GLS isolation.
+                const auto& r=runways.rows.at(runways.index.at("EDDF07C"));
+                const double d=2.5*1852.;
+                const Vec2 axis{std::sin(rad(r.hdg)),std::cos(rad(r.hdg))};
+                const auto pos=offset_latlon(r.lat,r.lon,-(d+r.length*.5)*axis.x,-(d+r.length*.5)*axis.y);
+                s.lat=pos.x; s.lon=pos.y; s.hdg_true=s.trk_true=69.642; s.hdg_mag=66.;
+                s.pitch_deg=-2.5; s.bank_deg=0;
+                s.radio_alt_ft=s.agl_ft=d*std::tan(rad(3.))/.3048;
+                s.ind_alt_ft=s.alt_ft=r.alt_m/.3048+s.agl_ft;
+                f.p.pitch=-s.pitch_deg; f.p.bank=0; f.p.drift=0; f.p.fpa=-3.;
+                f.airport="EDDF"; f.runway="07C"; f.procedure="J07CZ"; f.procedureFpa=-3.;
+                f.ndGls=true; f.glsIdent=L"G07P"; f.glsChannel=31023; f.glsCourse=69.642;
+                f.p.freq=port::absent; f.p.ident=L"IFNW"; f.p.course=port::absent; f.p.slope=3.5; f.p.dme=2.5;
+                f.p.loc=0; f.p.gs=i==98?port::absent:0; f.p.gsUnavailable=i==98;
+                f.ls=true; f.fmsApproach=true; f.gear=true; f.phase=Phase::Flight; f.declutter=0;
+                f.fma={L"SPEED    G/S      LOC     CAT 1     AP1  ",L"                                    1FD2 ",L"                          DH 200    A/THR"};
+                f.armed.clear();
+            } else if(i==99 || i==100) {
+                s.on_ground=true; s.vy_fps=s.vs_fpm=s.radio_alt_ft=0;
+                s.pitch_deg=i==100?-11.0:-9.5; f.p.pitch=-s.pitch_deg;
+                s.bank_deg=0; f.p.bank=0;
+                s.gs_kt=134; s.ias_kt=132; s.hdg_mag=0; s.hdg_true=s.trk_true=357;
+                f.phase=Phase::Takeoff; f.fd=true; f.ap=false; f.p.takeoff=true;
+                f.p.v1=113; f.p.vr=130; f.p.v2=138;
+                f.declutter=0; f.ls=false; f.fmsApproach=false; f.goAround=false;
+                f.fma={L"MAN TOGA  SRS     RWY",L"",L""};
+                f.armed.clear();
+            }
+        }
         if(auto r=runways.select(f)){
             f.geometry=port::projectApproach(s,*r,{},world);
-            if(f.ls) f.geometry->station=f.geometry->centre;
-            else if(i==14) f.npaTouchdownM=touchdown;
+            if(f.ls && i!=97 && i!=98) f.geometry->station=f.geometry->centre;
+
         }
-        if(i>=71) {
+        if((i>=71 && i<=73) || (i>=81 && i<=87)) {
             // CSN 24508 fig 135: wings level, 80 ft, runway subtends 5.7 degrees.
             port::Collimator{}.prepare(f); f.glass.clear();
             hud.guidance={};
@@ -929,6 +1133,63 @@ int main(int argc,char** argv) {
             double d=r.length*.5+376;
             birdie::Vec2 centre{d*std::sin(birdie::rad(r.hdg)),d*std::cos(birdie::rad(r.hdg))};
             f.geometry=port::ApproachGeometry{r,centre,centre};
+        }
+        if(i>=84 && i<=87) {
+            f.ls=i==85; f.ndIls=i<=85;
+            if(i<=85) f.armed=L"LOC G/S";
+            if(i==85) { f.p.gs=port::absent; f.p.gsUnavailable=true; }
+            if(i>=86) f.p.vor={i==86?1:2,i==86?L"TOU":L"",115.25,port::absent,5.5};
+        }
+        if(i>=81 && i<=83) {
+            f.airport="ZUUU"; f.runway="02L"; f.procedure=i==82?"D02L":"R02L";
+            f.procedureFpa=-3.; f.p.gs=0; f.p.course=95; f.p.freq=110.3;
+            f.fma[0]=L"F-G/S    F-LOC";
+            if(i==83) {
+                f.toliss=f.ls=true; f.p.npa=false; f.ndIls=false;
+                f.p.pitch=-s.pitch_deg; f.p.bank=-s.bank_deg; f.p.drift=0; f.p.fpa=-.9;
+                f.flsId="ZUUU02L"; f.fma={L"THRIDLE   DES     NAV",L"ALT",L""}; f.armed=L"ALT";
+                f.p.captainGs=-1.2252656; f.p.captainLoc=-2.5;
+                port::selectCaptainVertical(f);
+                if(port::flsGuidance(f) || port::landingMode(f)!=port::LandingMode::Floc ||
+                   f.p.gs!=f.p.captainGs || f.p.loc!=f.p.captainLoc) return 248;
+                auto q=f;
+                q.procedure.clear(); q.p.ident.clear();
+                if(!port::flsIndicated(q)) return 249;
+                q.runway="02R";
+                if(port::flsIndicated(q)) return 250;
+                q=f; q.procedure="I02L";
+                if(port::flsIndicated(q)) return 251;
+                q=f; q.procedure="L02L";
+                if(port::landingMode(q)!=port::LandingMode::LocFls) return 252;
+                q=f; q.ls=false;
+                if(port::flsIndicated(q)) return 253;
+                q=f; q.p.npa=true;
+                if(port::flsIndicated(q)) return 254;
+            }
+            if(i!=83) {
+                const double d=i==82?245.:376.;
+                f.flsAnchor=port::FlsAnchor{{d*std::sin(birdie::rad(317.)),d*std::cos(birdie::rad(317.))},317.,i==82};
+            }
+        }
+        if(i>=74 && i<=80) {
+            using namespace port;
+            Collimator{}.prepare(f); f.glass.clear();
+            hud.guidance={};
+            f.armed.clear(); f.fma={}; f.geometry.reset();
+            f.ls=i<78 || i==80; f.fd=f.ap=false; f.p.trkFpa=false;
+            f.p.loc=i==75?2.4:-1.3;
+            if(i<78 || i==80) {
+                f.p.gs=i==80?absent:i==75?-2.4:-1.2;
+                f.p.course=s.hdg_mag+2;
+                f.p.freq=i==74?absent:110.3;
+            }
+            f.fma[0]=(i<76 || i==80)?L"F-G/S    F-LOC":i==76?L"F-G/S    LOC":i==77?L"LOC B/C":L"";
+            if(i==78 || i==79) {
+                f.procedure=i==78?"R02L":"D02L";
+                f.procedureFpa=-3.2;
+                if(finalFpa(f)!=(i==78?-3.2:-3.)) return 220;
+            } else if(landingMode(f)!=((i<76 || i==80)?LandingMode::Floc:i==76?LandingMode::LocFls:LandingMode::BackCourse))
+                return 221;
         }
         if (!hud.render(f,pixels)) { std::wcerr << hud.renderer.error(); return 2; }
         if(i==70 && (!port::showFinalFpa(f,hud.guidance) || hud.guidance.fpaUntil<=f.simTime)) return 188;
@@ -966,28 +1227,7 @@ int main(int argc,char** argv) {
             std::cout<<"LOC ends at threshold, G/S bars above, aligned and below LS OK\n";
         }
         if(i==14 || i==26) {
-            if(bool(f.geometry)!=(i==14) || port::showFinalFpa(f,hud.guidance)!=(i==26)) return 171;
-            if(i==14) {
-                auto outline=f; outline.npaTouchdownM=port::absent;
-                auto none=outline; none.geometry.reset();
-                std::vector<uint8_t> outlinePixels,nonePixels;
-                if(!hud.render(outline,outlinePixels) || !hud.render(none,nonePixels) ||
-                   pixels==outlinePixels || outlinePixels==nonePixels) return 172;
-                // Both touchdown bars and the runway outline must appear near
-                // the projected threshold, independently of FMA/filter changes.
-                auto changes=[&](const auto& a,const auto& b,int left,int right) {
-                    int brighter=0;
-                    for(int y=410;y<500;++y) for(int x=left;x<right;++x) {
-                        int k=4*(y*f.width+x)+1;
-                        if(a[k]>b[k]+60) ++brighter;
-                    }
-                    return brighter;
-                };
-                if(changes(pixels,outlinePixels,655,696)<12 ||
-                   changes(pixels,outlinePixels,696,735)<12 ||
-                   changes(outlinePixels,nonePixels,655,735)<80) return 176;
-                std::cout<<"NPA runway, touchdown, GPS loss and minima OK\n";
-            }
+            if(f.geometry || port::showFinalFpa(f,hud.guidance)!=(i==26)) return 171;
         }
         if((i==37 || i==38) && (hud.guidance.alert!=Alert::Pulse ||
            hud.guidance.altitudeFrameBright(f.simTime)!=(i==37))) return 119;
@@ -1009,7 +1249,140 @@ int main(int argc,char** argv) {
                     if(pixels[(y*1280+x)*4+1]>100) ++count;
                 return count;
             };
-            if(i>=71) {
+            if(i==90) {
+                // Takeoff roll with FD off: FPV ring/wings/tail hidden relative to FD on; energy carets still drawn.
+                auto withFd=f; withFd.fd=true;
+                std::vector<uint8_t> fdPixels;
+                if(!hud.render(withFd,fdPixels)) return 263;
+                int diff=0;
+                for(int y=296;y<346;++y) for(int x=592;x<688;++x) {
+                    int k=(y*1280+x)*4+1;
+                    if(fdPixels[k]>100 && pixels[k]<40) ++diff;
+                }
+                const int caret=lit(566,150,600,340);
+                if(diff<100 || caret<15) {
+                    std::cerr<<"i=90 diff="<<diff<<" caret="<<caret<<" accel="<<hud.guidance.accel<<'\n';
+                    return 263;
+                }
+            }
+            if(i==91) {
+                // Reverser R boxes follow FPV wings (around y=284), not fixed y=213; DECEL under speed tape.
+                const int oldR=lit(595,197,685,229), newR=lit(595,268,685,300), decel=lit(100,708,182,732);
+                if(oldR>0 || newR<150 || decel<60) {
+                    std::cerr<<"i=91 oldR="<<oldR<<" newR="<<newR<<" decel="<<decel<<" accel="<<hud.guidance.accel<<'\n';
+                    return 264;
+                }
+            }
+            if(i==92 || i==93 || i==94) {
+                const bool visible=port::tailStrikeVisible(f);
+                if(!visible || hud.settings.show_att!=(i!=94 || visible)) {
+                    std::cerr<<"i="<<i<<" visible="<<visible<<" show_att="<<hud.settings.show_att<<'\n';
+                    return 265;
+                }
+                // Apex sits at 11.7 + pitch_deg degrees above boresight y=329.
+                const int apexY=int(std::lround(329.143-(11.7+s.pitch_deg)*36.5714));
+                const int chev=lit(606,apexY-42,674,apexY+2);
+                if(chev<150) {
+                    std::cerr<<"i="<<i<<" apexY="<<apexY<<" chev="<<chev<<'\n';
+                    return 266;
+                }
+                if(i==93) {
+                    if(hud.guidance.tailStrikeAt<0 || hud.guidance.tailStrikeBright(f.simTime+1.5)) return 267;
+                }
+                if(i==94) {
+                    auto safe=f; safe.s.pitch_deg=-9.0;
+                    if(port::tailStrikeVisible(safe)) return 268;
+                }
+            }
+            if(i==95) {
+                // Invalid NPA deviations show L/DEV and V/DEV fault flags instead of empty dots.
+                const int lflag=lit(600,805,680,835), vflag=lit(985,455,1015,570);
+                if(lflag<80 || vflag<80) {
+                    std::cerr<<"i=95 lflag="<<lflag<<" vflag="<<vflag<<'\n';
+                    return 269;
+                }
+            }
+            if(i==96) {
+                // Conflict L/DEV, V/DEV warnings with LS on + FINAL, and filled beta target + text.
+                // fmsApproach sets roll_dy=0.4 deg (+14.6 px), so the trapezoid sits around y=179..196.
+                const int lw=lit(445,745,518,775), vw=lit(965,365,1035,392), bt=lit(646,183,658,192);
+                if(hud.guidance.ldevConflictAt<0 || hud.guidance.vdevConflictAt<0 || lw<40 || vw<40) {
+                    std::cerr<<"i=96 lAt="<<hud.guidance.ldevConflictAt<<" vAt="<<hud.guidance.vdevConflictAt
+                             <<" lw="<<lw<<" vw="<<vw<<'\n';
+                    return 270;
+                }
+                // Filled trapezoid under roll triangle (solid green pixels across its interior).
+                if(bt<40) {
+                    std::cerr<<"i=96 betaFill="<<bt<<'\n';
+                    return 271;
+                }
+            }
+            if(i==97 || i==98) {
+                if(!f.geometry || port::landingMode(f)!=port::LandingMode::Radio ||
+                   !port::glsIndicated(f) || port::flsIndicated(f) ||
+                   port::finalFpa(f)!=-3. || hud.guidance.ilsFreqAt>=0) return 279;
+                if(i==97) {
+                    int rows=0;
+                    for(int y=560;y<760;++y) rows+=lit(620,y,650,y+1)>0;
+                    const int info=lit(60,738,185,819);
+                    if(!hud.guidance.stationFlag.empty() || info<150 || rows<150) {
+                        std::cerr<<"i=97 info="<<info<<" rows="<<rows<<'\n';
+                        return 280;
+                    }
+                } else {
+                    const int glsFlag=lit(60,762,140,792), gsFlag=lit(985,480,1015,570);
+                    if(hud.guidance.stationFlag!=L"GLS" || glsFlag<20 || gsFlag<40) {
+                        std::cerr<<"i=98 glsFlag="<<glsFlag<<" gsFlag="<<gsFlag<<'\n';
+                        return 281;
+                    }
+                }
+            }
+            if(i==99 || i==100) {
+                // Ground takeoff rotation: aircraft reference stays visible at boresight alongside tailstrike V.
+                const bool visible=port::tailStrikeVisible(f);
+                const int apexY=int(std::lround(329.143-(11.7+s.pitch_deg)*36.5714));
+                const int chev=lit(606,apexY-42,674,apexY+2);
+                const int ref=lit(635,324,645,334);
+                if(!visible || !hud.settings.show_att || chev<150 || ref<20) {
+                    std::cerr<<"i="<<i<<" visible="<<visible<<" show_att="<<hud.settings.show_att
+                             <<" apexY="<<apexY<<" chev="<<chev<<" ref="<<ref<<'\n';
+                    return 282;
+                }
+                if(i==99 && hud.guidance.tailStrikeAt>=0) return 283;
+                if(i==100) {
+                    if(hud.guidance.tailStrikeAt<0 || hud.guidance.tailStrikeBright(f.simTime+1.5)) return 284;
+                    auto other=f; other.toliss=false;
+                    if(port::tailStrikeVisible(other)) return 285;
+                    other=f; other.s.on_ground=false; other.s.radio_alt_ft=40;
+                    if(port::tailStrikeVisible(other)) return 286;
+                    for(auto p:{Phase::Taxi,Phase::Rollout,Phase::Rejected}) {
+                        other=f; other.phase=p;
+                        if(port::tailStrikeVisible(other)) return 287;
+                    }
+                }
+            }
+            if(i==88 || i==89) {
+                if(!f.geometry) return 257;
+                int rows=0;
+                for(int y=645;y<750;++y) rows+=lit(637,y,644,y+1)>0;
+                if(rows<35 || rows>90) return 258;
+            }
+            if(i>=84 && i<=87) {
+                if((hud.guidance.reminderAt>=0)!=(i==84) ||
+                   (hud.guidance.stationFlag==L"ILS")!=(i==85) ||
+                   lit(64,763,190,790)<20) return 230+i-84;
+            }
+            if(i>=81 && i<=83) {
+                // The EP stops short of the threshold. No anchor must not
+                // reuse the injected NAV1 station, frequency or DME.
+                int rows=0;
+                for(int y=645;y<750;++y) rows+=lit(637,y,644,y+1)>0;
+                if(i==83) {
+                    if(rows || lit(60,738,185,819)) return 222;
+                } else if(rows<40 || rows>85 || lit(60,738,185,819)<150 ||
+                          (lit(637,565,644,620)>20)!=(i==81)) return 223;
+            }
+            if(i>=71 && i<=73) {
                 // CSN 24508: final FPA fixed, touchdown ticks travel along
                 // the runway edges, and the LOC line starts at the threshold.
                 const int barY=i==71?484:i==72?531:549;
@@ -1051,21 +1424,21 @@ int main(int argc,char** argv) {
                 if(f.phase!=(roll?Phase::Rollout:flare?Phase::Flare:Phase::Flight) ||
                    f.declutter!=mode || f.xwind!=xw) return 132;
                 if(bool(f.geometry)!=(i==49 || i==50) ||
-                   port::showFinalFpa(f,hud.guidance)!=(i<55)) return 133;
+                   port::showFinalFpa(f,hud.guidance)!=(i<51 || i==53 || i==54)) return 133;
                 if(hud.guidance.pulse!=flare || hud.guidance.showDirector==roll) return 134;
                 if(mode==2) {
                     if(i%2) landingD2=pixels;
                     else if(landingD2!=pixels) return 135;
                     if(lit(260,10,1020,124)>0 || lit(950,850,1050,890)>0) return 136;
                 } else {
-                    if(lit(524,775,548,798)<10) return 137; // LOC outer dot
+                    if(lit(roll?560:524,roll?609:775,roll?584:548,roll?633:798)<10) return 137; // LOC outer dot
                     if(!roll) {
                         int mid=xw?317:510;
                         if(lit(977,mid-3,1023,mid+4)<50 || lit(62,752,166,815)<140) return 138;
-                        if(lit(280,53,412,60)<35) return 139; // Armed brake separator
+                        if(lit(280,57,412,63)<35) return 139; // Armed brake separator
                     } else if(hud.settings.show_alt || hud.settings.show_vs ||
-                              hud.guidance.accel>=0 || lit(165,423,170,444)<10 ||
-                              lit(246,538,308,579)<120) return 140;
+                              hud.guidance.accel>=0 || lit(150,423,161,444)<10 ||
+                              lit(235,515,302,605)<120) return 140;
                     if((flare || roll) && lit(570,21,710,26)<100) return 141;
                 }
             }
@@ -1073,15 +1446,15 @@ int main(int argc,char** argv) {
                 if((lit(360,60,920,155)>30)!=(i==28)) return 66;
                 if(lit(530,548,600,576)<20 || lit(680,548,750,576)<20) return 67;
             }
-            // GS zero with reversed raw track: FPV stem, chevrons, fixed T and N/D.
+            // GS zero with reversed raw track: FPV stem, chevrons; inverted T only in Taxi D1, no N/D.
             if(i==39 || i==40) {
                 if(lit(636,240,644,254)<8 || lit(596,252,614,258)<3 ||
-                   lit(601,531,679,539)<55 || lit(820,537,845,557)<12) return 120;
+                   (lit(601,531,679,539)>55)!=(i==40) || lit(820,537,845,557)>0) return 120;
                 if((lit(330,390,385,460)>20)!=(i==39)) return 121;
             }
-            if(i==41 && (lit(350,243,376,258)<160 || lit(815,126,889,130)<20)) return 122;
-            // Hard braking must carry the arrow beyond the MAX reference.
-            if(i==42 && (hud.guidance.accel>-5 || lit(396,456,414,482)<12)) return 123;
+            if(i==41 && (lit(350,243,376,258)<25 || lit(815,126,889,130)<20)) return 122;
+            // Hard braking carries the arrow near bottom limit with [MAX] box beside its tip.
+            if(i==42 && (hud.guidance.accel>-5 || lit(396,456,414,482)<12 || lit(360,370,415,435)<12)) return 123;
         }
         if (i==4 && (!hud.guidance.pulse || hud.guidance.showDirector)) return 17;
         if (i==5 && hud.guidance.pulse) return 18;

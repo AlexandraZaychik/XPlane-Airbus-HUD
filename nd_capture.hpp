@@ -16,6 +16,14 @@ namespace port {
 // Remember that pass's FBO and read it at Window/before, after the instruments
 // have rendered. Never change the draw FBO or read the desktop back buffer.
 struct NdCapture {
+    struct Layout {
+        int width,height,x,top;
+    };
+    static constexpr Layout tolissPanel{4096,4096,1000,505};
+    // Calibra beta.4 Panel.png and "ILS APP capt" in A330-200.acf.
+    // The text anchor is (755.5,753), with offset (-30,-11).
+    static constexpr Layout calibraPanel{2048,1024,700,243};
+    Layout layout=tolissPanel;
     using Bind=void (APIENTRY *)(GLenum,GLuint);
     using Exists=GLboolean (APIENTRY *)(GLuint);
     using Check=GLenum (APIENTRY *)(GLenum);
@@ -33,7 +41,7 @@ struct NdCapture {
         std::vector<std::string> nearby;
         double time;
         unsigned generation;
-        NdStrip sides[2];
+        NdStrip strip;
     };
     std::mutex mutex;
     std::condition_variable wake;
@@ -63,8 +71,13 @@ struct NdCapture {
             check=proc<Check>("glCheckFramebufferStatus");
         }
         glGetIntegerv(GL_VIEWPORT,viewport);
-        if(!bind || !exists || !check || viewport[2]!=NdStrip::panel || viewport[3]!=NdStrip::panel) {
-            if(!diagnosed) XPLMDebugString("[ToLissHUD] ND capture unavailable: expected 4096 lit panel and read FBO support.\n");
+        if(!bind || !exists || !check || viewport[2]!=layout.width || viewport[3]!=layout.height) {
+            if(!diagnosed) {
+                char line[200];
+                std::snprintf(line,sizeof line,"[ToLissHUD] ND capture unavailable: expected %dx%d lit panel and read FBO support.\n",
+                    layout.width,layout.height);
+                XPLMDebugString(line);
+            }
             diagnosed=true;
             next=now+5;
             return;
@@ -95,9 +108,8 @@ struct NdCapture {
             glPixelStorei(GL_PACK_ROW_LENGTH,0);
             glPixelStorei(GL_PACK_SKIP_ROWS,0);
             glPixelStorei(GL_PACK_SKIP_PIXELS,0);
-            for(int side=0;side<2;++side)
-                glReadPixels(viewport[0]+NdStrip::x,viewport[1]+NdStrip::panel-NdStrip::top[side]-NdStrip::h,
-                    NdStrip::w,NdStrip::h,GL_RGBA,GL_UNSIGNED_BYTE,input->sides[side].rgba.data());
+            glReadPixels(viewport[0]+layout.x,viewport[1]+layout.height-layout.top-NdStrip::h,
+                NdStrip::w,NdStrip::h,GL_RGBA,GL_UNSIGNED_BYTE,input->strip.rgba.data());
             glPopClientAttrib();
         }
         bind(read,old);
@@ -129,7 +141,7 @@ struct NdCapture {
             }
             try {
                 if(previous!=input->generation) { resolver=NdResolver{root}; previous=input->generation; }
-                auto result=resolver.update(input->nearby,input->time,readNd(input->sides[0]),readNd(input->sides[1]));
+                auto result=resolver.update(input->nearby,input->time,readNd(input->strip));
                 std::lock_guard guard(mutex);
                 if(input->generation==generation) latest=std::move(result);
             } catch(...) {
@@ -144,15 +156,24 @@ struct NdCapture {
         ++generation; queued.reset(); latest={}; logged.clear();
         fbo=0; next=0;
     }
+    std::string searchDestination;
     NdResult fallback(Frame& f,const Runways& db) {
         if(!registered) return {};
-        if(!f.airport.empty() || !f.runway.empty() || !f.fmsApproach || f.goAround || f.s.on_ground) {
+        if(!f.fmsApproach || f.goAround || f.s.on_ground) {
             if(!nearby.empty()) reset();
             return {};
         }
-        if(f.time>=refreshAt) {
+        // A confirmed destination narrows the search. The ND still supplies
+        // the procedure family and suffix, even after MCDU confirmation.
+        const auto destination=f.airport+f.runway;
+        if(destination!=searchDestination || f.time>=refreshAt) {
+            searchDestination=destination;
             std::vector<std::string> keys;
-            for(const auto& r:db.rows)
+            if(!destination.empty()) {
+                if(f.airport.size()==4 && f.runway.size()>=2) keys.push_back(destination);
+            } else if(flsIndicated(f) && db.index.contains(f.flsId)) {
+                keys.push_back(f.flsId);
+            } else for(const auto& r:db.rows)
                 if(Runways::inRange(f.s,r)) keys.push_back(r.icao+r.name);
             if(keys!=nearby) {
                 reset();
@@ -176,8 +197,9 @@ struct NdCapture {
         XPLMDebugString(line);
         return result;
     }
-    bool start(const std::filesystem::path& root) {
+    bool start(const std::filesystem::path& root,const Layout& panel) {
         reset();
+        layout=panel;
         context=nullptr; stopping=false; diagnosed=false;
         renderType=XPLMFindDataRef("sim/graphics/view/panel_render_type");
         if(!renderType || !XPLMRegisterDrawCallback(callback,xplm_Phase_Gauges,0,&gauges)) return false;

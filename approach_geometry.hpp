@@ -73,6 +73,7 @@ struct ApproachStabilizer {
         };
         geo.centre=adjust(geo.centre);
         if(geo.station) geo.station=adjust(*geo.station);
+        if(f.flsAnchor) f.flsAnchor->position=adjust(f.flsAnchor->position);
         r.hdg=pymod(course+turn,360.);
         return turn;
     }

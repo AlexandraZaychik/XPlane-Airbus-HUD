@@ -15,15 +15,33 @@ inline double mhz(double v) {
     else if (v>1e4) v/=100;
     return checked(v,108,111.95);
 }
+// Standard GBAS/GLS channels occupy 20000..39999 (SBAS 40000..99999).
+// ILS/VOR frequencies use 108..117.95 MHz or 10800..11795 (10 kHz).
+inline int glsChannel(double v) {
+    if(!std::isfinite(v)) return 0;
+    const double r=std::round(v);
+    if(std::abs(v-r)>1e-3) return 0;
+    const int ch=static_cast<int>(r);
+    return (ch>=20000 && ch<=99999) ? ch : 0;
+}
 struct Pfd {
+    double captainGs=absent, captainLoc=absent;
+    bool locUnavailable=false, gsUnavailable=false;
+    struct Vor {
+        int receiver=0;
+        std::wstring ident;
+        double freq=absent, dmeFreq=absent, distance=absent;
+    } vor;
     double ldev=absent,vdev=absent;
     bool npa=false, npaValid=false;
     bool trkFpa=false;
     double selectedFpa=absent;
     double loc=absent, gs=absent, course=absent, slope=absent, freq=absent, dme=absent;
+    int channel=0;
     std::wstring ident;
     double speed=absent, altitude=absent, v1=absent, vr=absent, v2=absent;
     double vls=absent, vmax=absent, vfe=absent, vf=absent, vs=absent, gd=absent;
+    double captAlt=absent, captIas=absent, iasTrend=absent;
     double vmo=absent;
     double prot=absent, alpha=absent, stall=absent, flap=absent, yaw=absent;
     double drift=absent, fpa=absent, pitch=absent, bank=absent, vertical=absent;
@@ -56,9 +74,15 @@ struct Pfd {
         vmax=v(n("laminar/A333/PFD/airspeed_ind/vmo_mmo"));
         vfe=v(n("laminar/A333/PFD/airspeed_ind/next_flap_speed"));
         auto type=n("sim/cockpit2/radios/indicators/nav1_type");
+        const double rawNav=n("sim/cockpit/radios/nav1_freq_hz");
+        const int ch=glsChannel(rawNav);
+        const bool ilsType=type>=0 && type<=65535 && (int(type)&(8|16));
+        const bool xpGls=ch>0 && (n("sim/cockpit2/radios/indicators/nav_src_ref")==3 ||
+                                  n("sim/cockpit/radios/gps_cdi_sensitivity")==13 || ilsType);
         // NAV1 type is a bit mask. IZW reports ILS + glideslope (8 | 32).
-        if(!(type>=0 && type<=65535) || !(int(type)&(8|16))) return;
-        freq=mhz(n("sim/cockpit/radios/nav1_freq_hz"));
+        if(!xpGls && !ilsType) return;
+        if(xpGls) channel=ch;
+        else freq=mhz(rawNav);
         course=checked(n("sim/cockpit2/radios/actuators/nav1_course_deg_mag_pilot"),0,360);
         if(n("sim/cockpit2/radios/indicators/nav1_display_horizontal")==1)
             loc=checked(n("sim/cockpit2/radios/indicators/nav1_hdef_dots_pilot"),-10,10);
@@ -66,9 +90,14 @@ struct Pfd {
             gs=checked(n("sim/cockpit2/radios/indicators/nav1_vdef_dots_pilot"),-10,10);
         if(n("sim/cockpit2/radios/indicators/nav1_has_dme")==1)
             dme=checked(n("sim/cockpit2/radios/indicators/nav1_dme_distance_nm"),0,399);
-        for(char ch:r.layer("sim/cockpit2/radios/indicators/nav1_nav_id"))
-            if((ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')) ident+=ch;
+        for(char chId:r.layer("sim/cockpit2/radios/indicators/nav1_nav_id"))
+            if((chId>='A'&&chId<='Z')||(chId>='0'&&chId<='9')) ident+=chId;
         if(ident.size()>5) ident.clear();
+        if(xpGls && ident.empty()) {
+            for(char chId:r.layer("sim/cockpit2/radios/indicators/nav11_nav_id"))
+                if((chId>='A'&&chId<='Z')||(chId>='0'&&chId<='9')) ident+=chId;
+            if(ident.size()>5) ident.clear();
+        }
     }
 
     template<class Reader> void read(Reader& r) {
@@ -78,18 +107,42 @@ struct Pfd {
         auto c=[&](std::string key){return n("toliss_airbus/pfdoutputs/captain/"+key);};
         auto v=[](double x){return checked(x,30,450);};
         // Dots from XP when available. Never equate a missing receiver with a centred beam.
-        freq=mhz(p("ils_frequency"));
-        const double nav=mhz(n("sim/cockpit/radios/nav1_freq_hz"));
+        vor={};
+        for(int i:{1,2}) {
+            auto id=std::to_string(i);
+            if(n("sim/cockpit2/EFIS/EFIS_"+id+"_selection_pilot")!=2) continue;
+            auto base="sim/cockpit2/radios/indicators/nav"+id+"_";
+            double type=n(base+"type");
+            if(!(type>=0 && type<=65535 && (int(type)&4))) continue;
+            vor.receiver=i;
+            vor.freq=checked(n("sim/cockpit/radios/nav"+id+"_freq_hz")/100.,108,117.95);
+            for(char ch:r.layer(base+"nav_id")) {
+                if(!ch) break;
+                if((ch>='A' && ch<='Z') || (ch>='0' && ch<='9')) vor.ident+=ch;
+            }
+            if(n(base+"has_dme")==1) vor.distance=checked(n(base+"dme_distance_nm"),0,399);
+            break;
+        }
+        const double rawFreq=p("ils_frequency");
+        freq=mhz(rawFreq);
+        channel=glsChannel(rawFreq);
+        const double rawNav=n("sim/cockpit/radios/nav1_freq_hz");
+        const double nav=mhz(rawNav);
+        if(!std::isfinite(freq) && channel==0) channel=glsChannel(rawNav);
         const bool paired=std::isfinite(freq) && std::abs(freq-nav)<.005;
         auto deviation=[&](bool verticalAxis){
             auto prefix=std::string("sim/cockpit2/radios/indicators/nav1_");
             auto valid=a(verticalAxis?"GSonCapt":"LOConCapt");
+            (verticalAxis?gsUnavailable:locUnavailable)=valid==0;
+            if(verticalAxis) captainGs=valid==1?checked(a("GSvalCapt"),-5,5):absent;
+            else captainLoc=valid==1?checked(a("LOCvalCapt"),-5,5):absent;
             if (valid==0) return absent;
             if (paired && n(prefix+(verticalAxis?"display_vertical":"display_horizontal"))==1) {
                 double dots=checked(n(prefix+(verticalAxis?"vdef_dots_pilot":"hdef_dots_pilot")),-10,10);
                 if (std::isfinite(dots)) return dots;
             }
-            return valid==1 ? checked(a(verticalAxis?"GSvalCapt":"LOCvalCapt"),-5,5) : absent;
+            if(verticalAxis) return captainGs;
+            return captainLoc;
         };
         npa=a("NPAScalesCapt")>0;
         ldev=vdev=absent;
@@ -117,6 +170,14 @@ struct Pfd {
                 if ((ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')) ident+=ch;
             if(ident.size()>5) ident.clear();
         }
+        if(ident.empty() && !std::isfinite(freq) && channel>0 && glsChannel(rawNav)==channel) {
+            for(const char* key:{"sim/cockpit2/radios/indicators/nav1_nav_id","sim/cockpit2/radios/indicators/nav11_nav_id"}) {
+                for(char ch:r.layer(key))
+                    if((ch>='A'&&ch<='Z')||(ch>='0'&&ch<='9')) ident+=ch;
+                if(ident.size()>5) ident.clear();
+                if(!ident.empty()) break;
+            }
+        }
         speed=v(p("ap_speed_value")); altitude=checked(p("ap_alt_target_value"),0,50000);
         v1=v(n("toliss_airbus/performance/V1")); v2=v(n("toliss_airbus/performance/V2"));
         vr=v(p("VR_value")); vls=v(p("VLS_value")); vmax=v(p("VMax_value"));
@@ -134,6 +195,9 @@ struct Pfd {
         managed=a("SPDmanaged")==1; altManaged=a("ALTmanaged")==1;
         metric=a("MetricAlt")==1;
         altConstraint=a("ALTisCstr")==1;
+        captAlt=checked(a("ALTCapt"),-2000,60000);
+        captIas=checked(a("IASCapt"),0,600);
+        iasTrend=checked(a("IASTrendCapt"),-50,50);
         currentM=metric?checked(a("ALTCapt_M"),-1000,20000):absent;
         // FCUALT_M belongs to the selected altitude, not an intervening FG constraint.
         targetM=metric && !altConstraint && std::abs(p("ap_altitude_reference")-altitude)<1

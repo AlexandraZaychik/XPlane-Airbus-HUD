@@ -5,11 +5,10 @@
 #include <memory>
 
 namespace port {
-// Measured on both sides of the ToLiss A320 4096 x 4096 lit panel.
+// Captain's ND on the lit panel.
 // Input is GL_RGBA, bottom row first. No screen or camera coordinates.
 struct NdStrip {
-    static constexpr int x=1000, w=280, h=53, panel=4096;
-    static constexpr int top[2]={505,1262};
+    static constexpr int w=280, h=53;
     std::array<unsigned char,w*h*4> rgba{};
 };
 

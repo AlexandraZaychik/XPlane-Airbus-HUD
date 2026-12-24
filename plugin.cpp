@@ -135,7 +135,8 @@ bool sample(Frame& f,Collimator& view,int w,int h) {
     static PhaseLogic phases;
     phases.apply(f,controls.declutter);
     auto fallback=nd.fallback(f,runways);
-    if(calibra && !f.fasId.empty() && f.fasId==lastFasId) {
+    if(calibra && !f.fasId.empty() && f.fasId==lastFasId &&
+       (lr330 || (!fallback.usable(f) && lastFas.usable(f)))) {
         fallback=lastFas;
         fallback.supplyDestination(f);
     }
@@ -147,6 +148,8 @@ bool sample(Frame& f,Collimator& view,int w,int h) {
         });
     }
     fallback.apply(f);
+    preferCaptainNpa(f);
+    if(f.procedure.empty()) selectCaptainVertical(f);
     return true;
 }
 
@@ -297,7 +300,6 @@ void draw(XPLMWindowID window,void*) {
     const double now=XPLMGetElapsedTime();
     controls.animate(now);
     avionics.poll(now);
-    if(!nd.nearby.empty() && !avionics.dest.confirmed.empty()) nd.reset();
     if (!visible || failed || controls.target>0 || controls.stow>.001 || controls.brightness<.01) {
         validSince=now;
         stats={};
@@ -458,7 +460,7 @@ PLUGIN_API int XPluginEnable() {
     if (!createOverlay()) return 0;
     try { worker=std::thread(renderLoop); }
     catch (...) { XPLMDestroyWindow(overlay); overlay=nullptr; return 0; }
-    if(!calibra && !nd.start(simRoot))
+    if(!lr330 && !nd.start(simRoot,calibra ? NdCapture::calibraPanel : NdCapture::tolissPanel))
         XPLMDebugString("[ToLissHUD] ND reader unavailable, using runway fallback.\n");
     XPLMRegisterCommandHandler(toggle,onToggle,1,nullptr);
     XPLMCheckMenuItem(menu,menuItem,visible?xplm_Menu_Checked:xplm_Menu_Unchecked);

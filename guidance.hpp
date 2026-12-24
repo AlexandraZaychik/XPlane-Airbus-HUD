@@ -20,7 +20,13 @@ struct ApproachGeometry {
     Vec2 centre;
     OptVec2 station;
 };
+struct FlsAnchor {
+    Vec2 position; // metres east/north of aircraft
+    double trueCourse;
+    bool endpoint;
+};
 struct Frame {
+    std::optional<FlsAnchor> flsAnchor;
     Phase phase=Phase::Flight;
     bool taxiReduced=false, toliss=false;
     SimState s;
@@ -33,7 +39,12 @@ struct Frame {
     double npaTouchdownM=absent;
     double procedureFpa=absent;
     bool ndObserved=false;
-    std::string procedure,fasId;
+    bool ndIls=false;
+    bool ndGls=false;
+    std::wstring glsIdent;
+    int glsChannel=0;
+    double glsCourse=absent;
+    std::string procedure,fasId,flsId;
     bool goAround=false, autoland=false;
     double pitchOrder=absent, bankOrder=absent, dh=0, mda=0;
     std::string airport, runway;
@@ -125,6 +136,18 @@ inline bool landingDisplay(const Frame& f) {
     return f.phase==Phase::Rollout || f.phase==Phase::Flare ||
            (f.phase==Phase::Flight && !f.goAround && (f.fmsApproach || f.gear));
 }
+// CSN 13223 / 13256 / 13264 / 13261: compressed MLG tailstrike pitch limit for A320/A320neo (11.7 deg).
+// Do not apply this geometry to A330 profiles.
+constexpr double a320TailStrikeDeg=11.7;
+inline bool tailStrikeVisible(const Frame& f) {
+    if(!f.toliss || !f.p.attOK) return false;
+    if(f.s.on_ground) return f.phase==Phase::Takeoff;
+    if(f.goAround || !f.gear) return false;
+    const bool landing=f.phase==Phase::Flare ||
+        (f.phase==Phase::Flight && f.s.radio_alt_ft>=0 && f.s.radio_alt_ft<400);
+    if(!landing) return false;
+    return f.declutter!=2 || (a320TailStrikeDeg+f.s.pitch_deg)<2.0;
+}
 struct DirectorAxis {
     double older=0,previous=0,value=0;
     void update(double sample,double dt) {
@@ -138,6 +161,73 @@ struct DirectorAxis {
     }
 };
 
+inline bool flsGuidance(const Frame& f) {
+    auto fls=[](const std::wstring& row) {
+        return row.find(L"F-LOC")!=row.npos || row.find(L"F-G/S")!=row.npos || row.find(L"FLS")!=row.npos;
+    };
+    return fls(f.armed) || std::any_of(f.fma.begin(),f.fma.end(),fls);
+}
+// The captain can display FLS while the FMA still reads DES / NAV.
+// FLS1ID identifies a target, not an APPR engagement or a validity bit.
+inline bool flsIndicated(const Frame& f) {
+    if(flsGuidance(f)) return true;
+    if(!f.toliss || !f.ls || f.p.npa || f.goAround || f.ndIls || f.ndGls ||
+       f.procedure.starts_with("I") || f.procedure.starts_with("J") || f.flsId.size()<6) return false;
+    if(!f.airport.empty() && !f.flsId.starts_with(f.airport)) return false;
+    if(!f.runway.empty() && f.flsId.substr(4)!=f.runway) return false;
+    if(f.procedure.empty() && !f.p.ident.empty()) return false;
+    static const std::regex target("[A-Z]{4}(0[1-9]|[12][0-9]|3[0-6])[LCR]?");
+    return std::regex_match(f.flsId,target);
+}
+// CSN 24508 figures 121-124. A radio LOC with F-G/S stays single.
+enum class LandingMode { Radio, Floc, LocFls, BackCourse, BackCourseFls };
+inline LandingMode landingMode(const Frame& f) {
+    auto has=[&](const wchar_t* text) {
+        for(const auto& row:f.fma) if(row.find(text)!=std::wstring::npos) return true;
+        return f.armed.find(text)!=std::wstring::npos;
+    };
+    const bool fls=flsIndicated(f);
+    if(f.procedure.starts_with("I") || f.procedure.starts_with("J")) return LandingMode::Radio;
+    if(has(L"B/C") || has(L"LOC BC"))
+        return fls?LandingMode::BackCourseFls:LandingMode::BackCourse;
+    if(f.procedure.starts_with("L")) return fls?LandingMode::LocFls:LandingMode::Radio;
+    if(fls && !f.procedure.empty()) return LandingMode::Floc;
+    if(has(L"F-LOC")) return LandingMode::Floc;
+    if(fls && has(L"LOC")) return LandingMode::LocFls;
+    return fls?LandingMode::Floc:LandingMode::Radio;
+}
+inline bool flsVertical(LandingMode mode) {
+    return mode==LandingMode::Floc || mode==LandingMode::LocFls || mode==LandingMode::BackCourseFls;
+}
+inline bool glsIndicated(const Frame& f) {
+    if(f.procedure.starts_with("I") || f.ndIls) return false;
+    if(f.procedure.starts_with("J") || f.ndGls) return true;
+    auto has=[&](const wchar_t* text) {
+        for(const auto& row:f.fma) if(row.find(text)!=std::wstring::npos) return true;
+        return f.armed.find(text)!=std::wstring::npos;
+    };
+    return has(L"GLS") || (f.ls && f.p.channel>0);
+}
+// With LS off ToLiss multiplexes L/DEV and V/DEV onto the captain
+// LOC and GS channels. Apply last so CIFP cannot replace a live needle.
+inline void preferCaptainNpa(Frame& f) {
+    auto& p=f.p;
+    if(!f.toliss || f.ls || !f.gps || !p.npaValid) return;
+    if(p.locUnavailable) p.ldev=absent;
+    else if(std::isfinite(p.captainLoc)) p.ldev=p.captainLoc;
+    if(p.gsUnavailable || !p.altOK || !std::isfinite(f.s.ind_alt_ft)) p.vdev=absent;
+    else if(std::isfinite(p.captainGs)) p.vdev=p.captainGs;
+}
+
+// Run after ND identity is resolved. A tuned NAV1 ILS cannot supply F-G/S.
+inline void selectCaptainVertical(Frame& f) {
+    if(!f.toliss) return;
+    const bool valid=f.p.altOK && std::isfinite(f.s.ind_alt_ft);
+    if(!valid) f.p.vdev=absent;
+    if(f.ls && landingMode(f)==LandingMode::Floc) f.p.loc=f.p.captainLoc;
+    if(f.ls && flsVertical(landingMode(f)))
+        f.p.gs=valid?f.p.captainGs:absent;
+}
 struct Guidance {
     // Approximate transient mode boxes when the source only publishes text.
     std::wstring landingMode, thrustMode;
@@ -173,6 +263,16 @@ struct Guidance {
     bool flag(int i,double t) const {
         return faultAt[i]>=0 && (t-faultAt[i]>=9 || blinkOn(t-faultAt[i]));
     }
+    double reminderAt=-1, stationAt=-1, locAt=-1, gsAt=-1, ilsFreqAt=-1;
+    double ldevAt=-1, vdevAt=-1, ldevConflictAt=-1, vdevConflictAt=-1;
+    double tailStrikeAt=-1;
+    std::wstring stationFlag;
+    static bool faultBright(double at,double t) {
+        return at>=0 && (t-at>=9 || blinkOn(t-at));
+    }
+    bool tailStrikeBright(double t) const {
+        return tailStrikeAt<0 || blinkOn(t-tailStrikeAt);
+    }
     void alerts(const Frame& f) {
         const bool ok[]={f.p.attOK,f.p.hdgOK,f.p.iasOK,f.p.altOK};
         for(int i=0;i<4;i++) {
@@ -186,7 +286,7 @@ struct Guidance {
         const auto previous=alert;
         if(target!=f.p.altitude || d<=200) alert=Alert::Normal;
         else if(distance<=200 || (distance<=750 && d>750 && alert==Alert::Pulse)) alert=Alert::Flash;
-        else if(distance>750 && d<=750 && alert!=Alert::Flash) alert=Alert::Pulse;
+        else if(distance>750 && d<=750) alert=Alert::Pulse;
         if(alert!=previous) alertStarted=f.simTime;
         target=f.p.altitude; distance=d;
     }
@@ -199,6 +299,7 @@ struct Guidance {
         return ground ? energyRate*(134./4.02/26.2)
                       : std::clamp(energyRate,-6.,6.)*(25./26.2);
     }
+    bool wasFpa=false;
     double dhAt=-1, minimumAt=-1, fpaUntil=-1, lastFpa=absent;
     static bool visibleSince(double start,double t) {
         return start>=0 && (t-start>=5 || blinkOn(t-start));
@@ -214,9 +315,53 @@ struct Guidance {
         auto crossing=[&](bool below,double& at){if(!below) at=-1;else if(at<0) at=t;};
         crossing(descent && f.dh>0 && ra>=0 && ra<=f.dh,dhAt);
         crossing(descent && f.p.altOK && f.mda>0 && s.ind_alt_ft<=f.mda,minimumAt);
+        const bool activeFpa=f.fma[0].find(L"FPA")!=std::wstring::npos;
         if(!f.p.trkFpa || !std::isfinite(f.p.selectedFpa)) fpaUntil=-1;
-        else if(std::isfinite(lastFpa) && lastFpa!=f.p.selectedFpa) fpaUntil=t+5;
+        else if(last>=0 && ((!wasFpa && activeFpa) || !std::isfinite(lastFpa) ||
+                            lastFpa!=f.p.selectedFpa)) fpaUntil=t+5;
+        wasFpa=activeFpa;
         lastFpa=f.p.selectedFpa;
+        const auto mode=port::landingMode(f);
+        const bool fls=flsVertical(mode);
+        auto hasMode=[&](const wchar_t* token) {
+            return f.armed.find(token)!=std::wstring::npos ||
+                f.fma[0].find(token)!=std::wstring::npos || f.fma[1].find(token)!=std::wstring::npos;
+        };
+        const bool gls=!fls && glsIndicated(f);
+        const bool ils=f.ndIls || f.procedure.starts_with("I") || hasMode(L"ILS");
+        const bool engaged=hasMode(L"G/S") || hasMode(L"LOC") || hasMode(L"LAND") || hasMode(L"APPR");
+        crossing(descent && !f.ls && (ils || gls || flsGuidance(f)) && engaged,reminderAt);
+        const bool monitor=descent && f.ls;
+        crossing(monitor && f.p.locUnavailable,locAt);
+        crossing(monitor && f.p.gsUnavailable,gsAt);
+        // CSN 13266 #22: show ILS fault flag when frequency is unavailable on an ILS approach.
+        crossing(monitor && !fls && !gls && ils && !std::isfinite(f.p.freq),ilsFreqAt);
+        // Missing OCR/anchor data alone is not evidence of an MMR failure.
+        std::wstring label;
+        if(locAt>=0 || gsAt>=0) {
+            if(fls) label=mode==LandingMode::Floc?L"FLS":L"LOC/FLS";
+            else if(gls) label=L"GLS";
+            else if(ils) label=L"ILS";
+        } else if(ilsFreqAt>=0) {
+            label=L"ILS";
+        }
+        if(stationFlag!=label) { stationFlag=label; stationAt=label.empty()?-1:t; }
+        // CSN 13266 #10, #26 (invalid L/DEV, V/DEV) and #11, #25 (LS pressed with FINAL / non-LS approach).
+        const bool npaMonitor=descent && !f.ls && f.p.npa && f.declutter!=2;
+        crossing(npaMonitor && !std::isfinite(f.p.ldev),ldevAt);
+        crossing(npaMonitor && !std::isfinite(f.p.vdev),vdevAt);
+        const bool finalMode=hasMode(L"FINAL");
+        const bool nonLsSelected=!f.procedure.empty() && !f.procedure.starts_with("I") &&
+                                 !f.procedure.starts_with("J") && !f.procedure.starts_with("L") && !fls;
+        const bool lsConflict=descent && f.phase==Phase::Flight && f.fmsApproach && f.ls && f.declutter!=2;
+        crossing(lsConflict && finalMode,ldevConflictAt);
+        crossing(lsConflict && (finalMode || nonLsSelected),vdevConflictAt);
+        // CSN 13223 / 13256 / 13264 / 13261: A320/A320neo MLG compressed tailstrike pitch limit is 11.7 deg.
+        const bool tailLimitActive=f.toliss && f.p.attOK &&
+            ((s.on_ground && f.phase==Phase::Takeoff) ||
+             (!s.on_ground && !f.goAround && f.gear &&
+              (f.phase==Phase::Flare || (f.phase==Phase::Flight && ra>=0 && ra<400))));
+        crossing(tailLimitActive && (11.7+s.pitch_deg)<1.0,tailStrikeAt);
         alerts(f);
         landingBoxes(f);
         bool air=!s.on_ground;
@@ -283,39 +428,38 @@ struct Runways {
                 { index[r.icao+r.name]=rows.size(); rows.push_back(r); }
         }
     }
+    // Search heuristic only for an unidentified airport, never a display limit.
     static bool inRange(const SimState& s,const Runway& r) {
-        if(std::abs(s.lat-r.lat)>.25 || std::abs(wrap180(s.trk_true-r.hdg))>55) return false;
+        if(std::abs(s.lat-r.lat)>.9 || std::abs(wrap180(s.trk_true-r.hdg))>55) return false;
         auto d=enu(r.lat,r.lon,s.lat,r.lon+wrap180(s.lon-r.lon));
-        return std::hypot(d.x,d.y)<=27000;
+        return std::hypot(d.x,d.y)<=100000;
     }
     const Runway* select(const Frame& f) {
         auto& s=f.s;
         double ra=s.radio_alt_ft;
         if (f.airport.empty() || f.runway.empty() || f.declutter || s.on_ground || f.phase!=Phase::Flight ||
-            !f.fmsApproach || f.goAround || (!f.ls&&!f.gps) || (!f.ls && !f.ap && !f.fd)
-            || !(ra>=0 && ra<=5000) || s.gs_kt<50 || s.vs_fpm>500) {
-            return nullptr;
-        }
+            !f.fmsApproach || f.goAround || !f.ls) return nullptr;
         if (f.dh>0) {
             if(ra<=f.dh) return nullptr;
         } else if (f.mda>0) {
             if(!(s.ind_alt_ft>f.mda)) return nullptr;
-        } else if (ra<=(f.ls?30:400)) return nullptr;
+        } else if (ra<=30) return nullptr;
         auto it=index.find(f.airport+f.runway);
         if (it==index.end()) return nullptr;
         auto& r=rows[it->second];
-        return inRange(s,r)?&r:nullptr;
+        // CSN 24508: hide after crossing the threshold, not at a fixed range.
+        auto d=enu(s.lat,s.lon,r.lat,s.lon+wrap180(r.lon-s.lon));
+        double a=rad(r.hdg);
+        return d.x*std::sin(a)+d.y*std::cos(a)>r.length*.5?&r:nullptr;
     }
     std::map<std::string,size_t> index;
 };
 
 inline void annunciations(hud::Batch& b,hud::Scene& inverse,const Frame& f,const Guidance& g) {
     b.set_xform({});
-    if(f.phase==Phase::Taxi) {
-        b.text(1000,875,f.taxiReduced?L"D":L"N",24,hud::kMid,true);
-        return;
-    }
-    if((!f.s.on_ground || f.phase==Phase::Takeoff || f.phase==Phase::Rejected) && f.declutter!=2)
+    // CSN 13253/13254/13265: omit N/D label in Taxi and Rejected; show N/D1 in Takeoff/Flight/Flare.
+    if(f.phase==Phase::Taxi) return;
+    if((!f.s.on_ground || f.phase==Phase::Takeoff) && f.declutter!=2)
         b.text(1000,875,f.declutter==1?L"D1":L"N",24,hud::kMid,true);
 
     if (f.declutter==2 || (f.phase==Phase::Flight && !f.ls && f.p.npa && !f.ap && !f.fd)) return;
@@ -336,16 +480,25 @@ inline void annunciations(hud::Batch& b,hud::Scene& inverse,const Frame& f,const
             rows[1].replace(0,4,L"TOGA");
         }
         auto& cell=rows[rejected?0:2];
-        if(f.p.brake==3 && cell.find_first_not_of(L' ')>=7 &&
+        const std::wstring brakeLabel=rejected?L"BRK RTO":L"BRK MAX";
+        if(f.p.brake==3 && cell.find_first_not_of(L' ')>=brakeLabel.size() &&
            std::none_of(rows.begin(),rows.end(),[](const auto& r){return r.find(L"BRK")!=r.npos;}))
-            cell.replace(0,7,L"BRK MAX");
+            cell.replace(0,brakeLabel.size(),brakeLabel);
     }
-    const bool splitToga=takeoff && rows[0].find(L"MAN")<6 && rows[1].find(L"TOGA")<6;
-    auto separator=[&](double x,double y,double dx) {
-        const double step=.88*dx;
-        for(int j=-3;j<=3;++j) {
-            double mid=x+j*step;
-            b.line(Polyline{{mid-.31*step,y},{mid+.31*step,y}},3,true);
+    const bool splitToga=takeoff && rows[0].find(L"MAN")<6 && (rows[1].find(L"TOGA")<6 || rows[1].find(L"FLX")<6);
+    const double armedPx=compact?16.:20.;
+    const double sepY1=compact?60.:58.5, sepY2=compact?95.:93.5;
+    // CSN 13241 fig 008 / 13256 fig 006 / 13257 fig 010: thin, crisp dashes
+    // (~56% ink, ~44% gap) centered vertically between engaged and armed rows.
+    // Birdie strokes use square caps (+w total length), so subtract w/2 per end.
+    auto separator=[&](double x,double y,double dx,size_t chars) {
+        constexpr double stroke=2.;
+        const int count=std::clamp(int(std::ceil(double(chars)*.85)),5,7);
+        const double step=(compact?1.08:1.12)*dx;
+        const double half=std::max(1.5,.28*step-.5*stroke);
+        for(int j=0;j<count;++j) {
+            const double mid=x+(double(j)-.5*(count-1))*step;
+            b.line(Polyline{{mid-half,y},{mid+half,y}},stroke,true);
         }
     };
     // A locally inferred brake label must never resize the published FMA grid.
@@ -358,10 +511,8 @@ inline void annunciations(hud::Batch& b,hud::Scene& inverse,const Frame& f,const
         const auto idle=rows[0].find(L"THR IDLE");
         const double centre=640+((idle<8?idle+4.:3.5)-columns*.5)*dx;
         const std::wstring label=f.p.brake==1?L"BRK LO":L"BRK MED";
-        separator(centre,56,dx);
-        for(size_t i=0;i<label.size();++i)
-            if(label[i]!=L' ') b.text(centre+(double(i)-.5*(label.size()-1))*dx,83,
-                                      std::wstring(1,label[i]),13,hud::kMid,true);
+        separator(centre,sepY1,dx,label.size());
+        b.text(centre,83,label,armedPx,hud::kMid,true);
     }
     for (int row=0;row<3;++row) {
         const auto& line=rows[row];
@@ -394,63 +545,99 @@ inline void annunciations(hud::Batch& b,hud::Scene& inverse,const Frame& f,const
         }
         if(row==0 && splitToga) {
             double left=thrustX-2*dx-3, right=thrustX+2*dx+3;
-            b.line(Polyline{{left,17},{right,17},{right,88},{left,88}},2,true,true);
+            b.line(Polyline{{left,17},{right,17},{right,86},{left,86}},2,true,true);
         }
-        if(rejected && line.find(L"BRK MAX")<9) {
-            double left=640+(double(line.find(L"BRK MAX"))-.5*line.size())*dx-3;
+        if(rejected && line.find(L"BRK RTO")<9) {
+            double left=640+(double(line.find(L"BRK RTO"))-.5*line.size())*dx-3;
             double right=left+7*dx+6,y=48.+row*35;
             b.line(Polyline{{left,y-31},{right,y-31},{right,y+5},{left,y+5}},2,true,true);
         }
         auto athr=row==2 && f.athrArmed?line.find(L"A/THR"):line.npos;
-        if(athr!=line.npos) separator(640+(athr+2.5-.5*line.size())*dx,91,dx);
+        if(athr!=line.npos) {
+            const double cx=640+(double(athr)+2.-.5*(line.size()-1))*dx;
+            separator(cx,sepY2,dx,5);
+            b.text(cx,48+row*35,L"A/THR",armedPx,hud::kMid,true);
+        }
         if(row==0 && f.p.boxAP) highlight(L"AP");
-        if(row==1 && f.p.boxFD) highlight(line.find(L"1FD")!=line.npos?L"1FD":L"-FD");
+        if(row==1 && f.p.boxFD) {
+            const auto fd=line.find(L"1FD")!=line.npos?L"1FD":line.find(L"2FD")!=line.npos?L"2FD":L"-FD";
+            highlight(fd);
+        }
         if(row==2 && f.p.boxThr && !f.athrArmed) highlight(L"A/THR");
+        auto armedAt=[&](size_t i){
+            return row==1 && i<f.armed.size() && line[i]!=L' ' && f.armed[i]!=L' ';
+        };
+        if(row==1) {
+            // Render each armed phrase tightly centered on its column, matching CSN 13241 / 13256.
+            const size_t n=std::min(line.size(),f.armed.size());
+            for(size_t i=0;i<n;) {
+                if(!armedAt(i)) { ++i; continue; }
+                const size_t start=i;
+                while(armedAt(i) || (i<n && armedAt(i+1))) ++i;
+                size_t end=i;
+                while(end>start && line[end-1]==L' ') --end;
+                const double cx=640+(.5*(start+end-1)-.5*(line.size()-1))*dx;
+                const std::wstring token=line.substr(start,end-start);
+                separator(cx,sepY1,dx,token.size());
+                if(f.p.altConstraint && token==L"ALT") {
+                    inverse.has_main=true;inverse.rgb[1]=0;inverse.outline=0;
+                    const double hw=std::max(1.5*dx,24.)+2.;
+                    b.fill({{cx-hw,62},{cx+hw,62},{cx+hw,87},{cx-hw,87}},true);
+                    inverse.main.text(cx,83,token,armedPx,hud::kMid,true);
+                } else {
+                    b.text(cx,83,token,armedPx,hud::kMid,true);
+                }
+            }
+        }
         for (size_t i=0;i<line.size();++i) {
             if (line[i]==L' ') continue;
-            bool armed=(row==1 && i<f.armed.size() && f.armed[i]!=L' ') ||
-                       (athr!=line.npos && i>=athr && i<athr+5);
+            if (row==1 && i<f.armed.size() && f.armed[i]!=L' ') continue;
+            if (athr!=line.npos && i>=athr && i<athr+5) continue;
             double x=640+(i-(line.size()-1)*.5)*dx;
             if(centred && i>=modeAt && i<modeAt+g.landingMode.size())
                 x=640+(double(i-modeAt)-.5*(g.landingMode.size()-1))*dx;
             if(splitToga && row<2) {
-                size_t first=line.find(row==0?L"MAN":L"TOGA");
-                if(i>=first && i<first+3+row) x=thrustX+(double(i-first)-1-.5*row)*dx;
+                const wchar_t* prefix=row==0?L"MAN":(rows[1].find(L"FLX")<6?L"FLX":L"TOGA");
+                size_t first=line.find(prefix);
+                if(first!=line.npos) {
+                    size_t end=line.find(L' ',first);
+                    if(end==line.npos) end=line.size();
+                    if(i>=first && i<end)
+                        x=thrustX+(double(i-first)-.5*(double(end-first)-1.))*dx;
+                }
             }
-            auto alt=line.find(L"ALT");
-            bool cst=row==1 && armed && f.p.altConstraint && alt!=line.npos && i>=alt && i<alt+3;
-            if(cst) {
-                inverse.has_main=true;inverse.rgb[1]=0;inverse.outline=0;
-                b.fill({{x-dx*.51,65},{x+dx*.51,65},{x+dx*.51,87},{x-dx*.51,87}},true);
-            }
-            (cst?inverse.main:b).text(x,48+row*35,std::wstring(1,line[i]),armed?(compact?13:17):std::min(32.,1.46*dx),hud::kMid,true);
-        }
-    }
-    // DSC-34-SURV-70a-20-30 p.27. Separate only the columns with armed
-    // modes. Use the same character grid as row two, excluding FD status.
-    const auto& row=rows[1];
-    if(!row.empty()) {
-        const double dx=spacing(row.size());
-        const auto n=std::min(row.size(),f.armed.size());
-        auto armed=[&](size_t i){return i<n && row[i]!=L' ' && f.armed[i]!=L' ';};
-        for(size_t i=0;i<n;) {
-            if(!armed(i)) { ++i; continue; }
-            const size_t start=i;
-            while(armed(i) || (i<n && armed(i+1))) ++i;
-            const double x=640+(.5*(start+i)-.5*row.size())*dx;
-            separator(x,56,dx);
+            b.text(x,48+row*35,std::wstring(1,line[i]),std::min(32.,1.46*dx),hud::kMid,true);
         }
     }
 }
 
 inline Vec2 direction(const SimState&,double,double);
+// CSN 24508, figures 131-134, 142 and 165.
+inline bool procedureCue(const Frame& f) {
+    return !f.ls && std::isfinite(f.procedureFpa) &&
+        (f.procedure.starts_with("R") || f.procedure.starts_with("H"));
+}
+inline double finalFpa(const Frame& f) {
+    // An unrelated tuned ILS may still publish its slope during FLS.
+    if(f.ls && !f.procedure.empty() && !f.procedure.starts_with("I") &&
+       std::isfinite(f.procedureFpa)) return f.procedureFpa;
+    if(f.ls && std::isfinite(f.p.slope)) return -f.p.slope;
+    if((f.ls && std::isfinite(f.procedureFpa)) || procedureCue(f)) return f.procedureFpa;
+    return f.p.trkFpa?f.p.selectedFpa:-3.;
+}
+inline bool showFinalFpa(const Frame& f,const Guidance& g) {
+    // CSN 13245 fig 004 / 13260 fig 004: D1 hides final approach FPA; normal and D2 show it.
+    return !f.s.on_ground && f.phase==Phase::Flight && f.fmsApproach && f.declutter!=1 &&
+        (f.ls || procedureCue(f) || f.p.trkFpa || (!f.fd && !f.ap) || f.declutter==2) &&
+        !f.goAround && !g.flare && f.p.attOK && std::isfinite(finalFpa(f));
+}
 inline void director(hud::Batch& b,const Frame& f,const Guidance& g,double x,double y) {
 
     if (!g.showDirector) return;
     const double roll=g.directorRoll.value, pitch=g.directorPitch.value;
     double u=x+13*roll, v=y+37*pitch+std::sin(rad(f.s.bank_deg))*13*roll;
     double cx=std::clamp(u,238.,f.ls?940.:1004.), cy=std::clamp(v,153.,975.);
-    if(f.p.trkFpa && f.simTime<g.fpaUntil && std::isfinite(f.p.selectedFpa) &&
+    if((f.ls || !showFinalFpa(f,g)) && f.p.trkFpa && f.simTime<g.fpaUntil && std::isfinite(f.p.selectedFpa) &&
        f.fma[0].find(L"FPA")!=std::wstring::npos) {
         auto target=direction(f.s,f.s.trk_true,f.p.selectedFpa);
         if(target.y>150 && target.y<960) {

@@ -4,6 +4,7 @@
 
 namespace birdie::hud {
 void altitude_frame(Batch&, const Settings&, double);
+void altitude_major_digits(Scene&, const Batch&, double, const Settings&, double);
 }
 
 namespace port {
@@ -65,6 +66,8 @@ inline unsigned applyPfd(Frame& f) {
     if(p.attOK && std::isfinite(p.pitch)) { f.s.pitch_deg=-p.pitch; sources|=1; }
     if(p.attOK && std::isfinite(p.bank)) { f.s.bank_deg=-p.bank; sources|=2; }
     if(p.altOK && std::isfinite(p.vertical)) { f.s.vy_fps=p.vertical/60; sources|=4; }
+    if(p.altOK && std::isfinite(p.captAlt)) f.s.ind_alt_ft=p.captAlt;
+    if(p.iasOK && std::isfinite(p.captIas)) f.s.ias_kt=p.captIas;
     return sources;
 }
 
@@ -105,17 +108,26 @@ inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& mod
     batch.set_xform({});
     if(!rolling(frame)) energy(batch,frame,guidance,x,y,u,w);
     director(batch,frame,guidance,u,w);
+    // CSN 13256: during takeoff roll, show FPV only when FD is ON (always shown airborne).
+    const bool showFpv=!(s.on_ground && frame.phase==Phase::Takeoff && !frame.fd);
     const double ra=frame.s.radio_alt_ft;
-    if (!frame.s.on_ground && ra>=0 && ra<2500) {
+    const bool showRa=!frame.s.on_ground && ra>=0 && ra<2500;
+    const bool showDh=showRa && Guidance::visibleSince(guidance.dhAt,frame.simTime);
+    const double base=std::min(y+(landingDisplay(frame)?80.:91.),978.);
+    if (showRa) {
         int step=ra>=50?10:ra>=10?5:1;
         const bool bold=frame.dh>0 && ra<frame.dh+100;
         double size=ra>400?24:bold?34:29;
         auto value=std::to_wstring(std::lround(ra/step)*step);
-        double base=std::min(y+(landingDisplay(frame)?80.:91.),978.);
         batch.text(x,base,value,size,hud::kMid,true);
         if (bold) batch.text(x+1.5,base,value,size,hud::kMid,true);
-        if (Guidance::visibleSince(guidance.dhAt,frame.simTime))
+        if (showDh)
             batch.text(x,base+34,L"DH",28,hud::kMid,true);
+    }
+    // CSN 13220: show BETA TARGET message below FPV when active (engine failure).
+    if(!frame.s.on_ground && frame.p.betaTarget) {
+        const double by=std::min(base+(showDh?64.:showRa?34.:0.),978.);
+        batch.text(x,by,L"BETA TARGET",19,hud::kMid,true);
     }
     bool clipped = x != u || y != w;
     auto stroke = [&](Polyline points, bool close = false) {
@@ -137,23 +149,26 @@ inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& mod
             distance += len;
         }
     };
-    constexpr double r = 16;
-    if (frame.ap) stroke({{x-r,y},{x,y-r},{x+r,y},{x,y+r}}, true);
-    else {
-        Polyline circle;
-        for (int i=0; i<32; ++i) circle.push_back({x+r*std::cos(i*kPi/16),y+r*std::sin(i*kPi/16)});
-        stroke(circle,true);
+    if(showFpv) {
+        constexpr double r = 16;
+        if (frame.ap) stroke({{x-r,y},{x,y-r},{x+r,y},{x,y+r}}, true);
+        else {
+            Polyline circle;
+            for (int i=0; i<32; ++i) circle.push_back({x+r*std::cos(i*kPi/16),y+r*std::sin(i*kPi/16)});
+            stroke(circle,true);
+        }
+        stroke({{x-r,y},{x-48,y}});
+        stroke({{x+r,y},{x+48,y}});
+        stroke({{x,y-r},{x,y-32}});
     }
-    stroke({{x-r,y},{x-48,y}});
-    stroke({{x+r,y},{x+48,y}});
-    stroke({{x,y-r},{x,y-32}});
     // FCOM PDF 23, 53. Both stems start on the FPV wings, inside the delta bar.
     if(rolling(frame) && frame.p.spoilers)
         for(double side:{-1.,1.}) box(batch,x+side*37,y-14,10,10,true);
+    if(rolling(frame)) reverserSymbols(batch,frame,x,y);
     if (guidance.pulse) {
         for (double ax:{x-26.,x+26.}) {
-            batch.line(Polyline{{ax,y},{ax,y-23}},3.5,true);
-            batch.line(Polyline{{ax-6,y-15},{ax,y-25},{ax+6,y-15}},3.5,true);
+            batch.line(Polyline{{ax,y},{ax,y-15}},3.5,true);
+            batch.fill({{ax,y-26},{ax-6.5,y-14},{ax+6.5,y-14}},true);
         }
     }
 }
@@ -196,15 +211,20 @@ struct Hud {
         settings.line_w=compact?.88:ground?.94:1.;
         settings.roll_dy=compact?.4:0.;
         settings.hud_outline=ground?.26:.32;
-        // Keep the upstream speed scale for rejected takeoffs.
-        settings.show_speed=normal && f.p.iasOK && f.phase==Phase::Rejected;
+        // Use the unified CSN speed tape across all ground phases including rejected takeoff.
+        settings.show_speed=false;
         settings.show_gs=false; // Ground speed and wind have independent phase rules.
         settings.show_alt=normal && !roll && f.p.altOK;
         settings.sty_alt="airbus";
+        settings.sty_roll=f.p.betaTarget?"airbus_beta":"airbus";
         settings.show_roll=normal && !ground && f.p.attOK;
-        settings.show_vs=normal && !ground && (!f.toliss || (sources&4));
+        settings.show_vs=normal && !ground && f.p.altOK && (!f.toliss || (sources&4));
+        const bool tailStrike=tailStrikeVisible(f);
         settings.show_hdg=!reduced && f.p.hdgOK && f.p.attOK;
-        settings.show_att=normal && !ground && f.p.attOK;
+        // CSN 13220 / 13223 / 13261: show aircraft reference airborne (normal),
+        // during ground takeoff, and in D2 when the tailstrike indicator appears.
+        settings.show_att=(normal && (!ground || f.phase==Phase::Takeoff) && f.p.attOK) ||
+                          (reduced && tailStrike && f.p.attOK);
         const bool horizon=f.p.attOK && std::abs(f.s.bank_deg)<=71 && f.s.pitch_deg>=-39 && f.s.pitch_deg<=20;
         const bool maskedHorizon=horizon && (normal || (reduced && landingDisplay(f))) && (!ground || f.phase==Phase::Rollout) && f.p.attOK && f.p.iasOK &&
                                  (f.p.altOK || ground) && std::abs(f.s.pitch_deg)<40;
@@ -212,14 +232,21 @@ struct Hud {
         if(!horizon) settings.show_hdg=false;
         if(maskedHorizon) settings.show_hdg=false;
         settings.sty_ladder=compact?"compact_airbus":"airbus";
+        if(f.ls && !ground && f.phase!=Phase::Takeoff) settings.sty_ladder+="_loc";
         settings.show_pitch_minor=false;
         settings.ladder_step_deg=ground||reduced||!f.p.attOK?0:5;
         settings.line_span_deg=6.5;
         settings.line_gap_deg=1.5;
         const bool initialClimb=!ground && f.phase==Phase::Takeoff;
         if(!f.p.attOK || !f.p.hdgOK) rw=nullptr;
-        if(f.ls && rw && std::isfinite(f.p.course) &&
-           std::abs(wrap180(f.p.course+f.s.hdg_true-f.s.hdg_mag-rw->hdg))>15) rw=nullptr;
+        if(f.ls && rw) {
+            const bool gls=!flsVertical(landingMode(f)) && glsIndicated(f);
+            const double course=landingMode(f)==LandingMode::Floc ?
+                (f.flsAnchor?f.flsAnchor->trueCourse:absent) :
+                gls && (f.p.channel<=0 || !std::isfinite(f.p.course)) && std::isfinite(f.glsCourse) ? f.glsCourse :
+                f.p.course+f.s.hdg_true-f.s.hdg_mag;
+            if(std::isfinite(course) && std::abs(wrap180(course-rw->hdg))>15) rw=nullptr;
+        }
         const double runwayTurn=runwayMotion.update(f,rw);
         model.update(f.s, f.time);
         // The port draws RA below its own FPV. Suppress the stock side readout and overlapping threshold label.
@@ -248,11 +275,19 @@ struct Hud {
         const double focal=.5*f.height/std::tan(rad(f.s.cam_vfov)*.5);
         labels.main=hud::Batch(scene.main.homography(),focal*rad(1.)/36.5714);
         labels.main.set_finish(settings.line_w,settings.text_size);
-        hud::Scene frame;
+        hud::Scene frame, majorDrum;
         if(settings.show_alt) {
             frame=labels;
             hud::altitude_frame(frame.main,settings,display.ind_alt_ft);
+            majorDrum.has_main=true;
+            majorDrum.outline=scene.outline;
+            majorDrum.clip=scene.clip;
+            majorDrum.border=scene.border;
+            hud::altitude_major_digits(majorDrum,labels.main,focal*rad(1.)/36.5714,settings,display.ind_alt_ft);
         }
+        hud::Scene bugFill;
+        bugFill.outline=0;
+        bugFill.main=labels.main;
         hud::Scene inverse;
         inverse.main=labels.main;
         auto& b=labels.main;
@@ -261,12 +296,18 @@ struct Hud {
             double sign=f.s.pitch_deg<0?1.:-1.;
             b.line(Polyline{{480,500-90*sign},{640,500+90*sign},{800,500-90*sign}},8,true);
         }
-        if(settings.show_alt && Guidance::visibleSince(guidance.minimumAt,f.simTime))
-            b.text(1095,tapeMid+fullSpan+(f.p.metric?164:110),L"MINIMUM",24,hud::kMid,true);
-        const double trend=model.filters().trend10();
+        const bool minimumVisible=settings.show_alt && Guidance::visibleSince(guidance.minimumAt,f.simTime);
+        if(minimumVisible) {
+            const double minY=f.xwind ? shortMid+altHalf+30.
+                : (f.p.metric && std::isfinite(f.p.altitude) && f.p.altitude<=f.s.ind_alt_ft)
+                    ? tapeMid+fullSpan+164. : tapeMid+fullSpan+30.;
+            b.text(1095,minY,L"MINIMUM",24,hud::kMid,true);
+        }
+        const double trend=std::isfinite(f.p.iasTrend)?f.p.iasTrend*10.
+            :std::isfinite(f.iasRateKtsSec)?f.iasRateKtsSec*10.
+            :model.filters().trend10();
         trendVisible=f.p.iasOK && speedTrendVisible(trendVisible,trend);
-        if(normal && f.phase!=Phase::Rejected) tapes(b,inverse,f,guidance.airTime,settings.show_alt,trendVisible?trend:0.);
-        if(reduced && f.p.iasOK) reducedSpeed(b,f);
+        if(!f.taxiReduced) tapes(b,bugFill,inverse,f,guidance.airTime,settings.show_alt,trendVisible?trend:0.);
         if(reduced && f.p.attOK){
             for(double side:{-1.,1.}) {
                 // Leave clearance around RA and the final FPA on approach.
@@ -283,10 +324,16 @@ struct Hud {
             }
         }
         if(guidance.flag(0,f.simTime)) b.text(640,370,L"ATT",34,hud::kMid,true);
-        if(guidance.flag(1,f.simTime)) b.text(640,425,L"HDG",29,hud::kMid,true);
+        if(guidance.flag(1,f.simTime)) b.text(640,875,L"HDG",29,hud::kMid,true);
         if(guidance.flag(2,f.simTime)) b.text(126,520,L"SPD",32,hud::kMid,true);
         if(guidance.flag(3,f.simTime) && normal && !roll) b.text(1100,520,L"ALT",32,hud::kMid,true);
-        if(f.p.npa && !ground && !initialClimb && !reduced && !f.ls) nonPrecision(b,f);
+        if(f.p.npa && !ground && !initialClimb && !reduced && !f.ls) nonPrecision(b,f,guidance);
+        if(!ground && !initialClimb && !reduced && !f.ls) {
+            if(guidance.reminderAt>=0) {
+                if(Guidance::visibleSince(guidance.reminderAt,f.simTime))
+                    b.text(64,785,L"LS",25,hud::kStart,true);
+            } else vorInfo(b,f.p.vor);
+        }
         if(ground) groundSymbols(b,f,guidance);
         if(!reduced && !initialClimb && (f.ls || (ground && std::isfinite(f.p.loc))))
             landingScale(b,f,guidance,ground);
@@ -303,12 +350,20 @@ struct Hud {
             flightHorizon(scene.main,f);
         }
         if(!ground && !reduced && horizon && f.p.hdgOK) headingReferences(scene.main,f);
+        if(tailStrike) tailStrikeIndicator(scene.main,f,guidance);
         if(f.p.attOK && f.p.hdgOK) vectorSymbol(scene.main, f, model,guidance,sources);
         auto commands=hud::commands(scene,f.brightness);
         if(frame.has_main) {
             frame.clip=scene.clip;
             const double opacity=guidance.altitudeFrameBright(f.simTime)?1.:.35;
             hud::append_commands(commands,frame,f.brightness*opacity);
+        }
+        if(majorDrum.drum)
+            hud::append_commands(commands,majorDrum,f.brightness);
+        if(bugFill.has_main) {
+            bugFill.clip=labels.clip;
+            bugFill.border=labels.border;
+            hud::append_commands(commands,bugFill,f.brightness*.62);
         }
         hud::append_commands(commands,labels,f.brightness);
         if(inverse.has_main) {

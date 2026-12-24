@@ -19,9 +19,9 @@ inline std::optional<int> cifpNumber(const std::string& field) {
     return n;
 }
 
-inline std::array<std::string,29> cifpFields(const std::string& line) {
+inline std::array<std::string,32> cifpFields(const std::string& line) {
     std::istringstream in(line);
-    std::array<std::string,29> fields;
+    std::array<std::string,32> fields;
     for(auto& field:fields) {
         if(!std::getline(in,field,',')) break;
         field=trim(field);

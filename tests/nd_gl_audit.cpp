@@ -26,7 +26,9 @@ int XPLMUnregisterDrawCallback(XPLMDrawCallback_f fn,XPLMDrawingPhase p,int befo
 }
 int main(int argc,char** argv) {
     using namespace port;
-    if(argc!=3 && argc!=4) return 2;
+    if(argc<3 || argc>5 || (argc==5 && std::string_view(argv[4])!="calibra")) return 2;
+    const bool calibra=argc==5;
+    const auto layout=calibra ? NdCapture::calibraPanel : NdCapture::tolissPanel;
     auto window=CreateWindowW(L"STATIC",L"ND replay",WS_POPUP,0,0,32,32,nullptr,nullptr,nullptr,nullptr);
     auto dc=GetDC(window);
     PIXELFORMATDESCRIPTOR fmt{};
@@ -43,17 +45,17 @@ int main(int argc,char** argv) {
     GLuint panel,tex;
     gen(1,&panel); bind(fb,panel);
     glGenTextures(1,&tex); glBindTexture(GL_TEXTURE_2D,tex);
-    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,4096,4096,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,layout.width,layout.height,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
     attach(fb,0x8ce0,GL_TEXTURE_2D,tex,0);
-    glViewport(0,0,4096,4096);
+    glViewport(0,0,layout.width,layout.height);
     glPixelStorei(GL_PACK_ALIGNMENT,8);
     glPixelStorei(GL_PACK_ROW_LENGTH,300);
     NdCapture nd;
-    if(!nd.start(argv[1])) return 6;
+    if(!nd.start(argv[1],layout)) return 6;
     Runways db;
     Runway rw{};
     rw.icao="ZUUU"; rw.name="02L"; rw.lat=30.578526; rw.lon=103.947; rw.hdg=21.84;
-    if(argc==4) db.load(argv[3]);
+    if(argc>=4) db.load(argv[3]);
     else { db.rows.push_back(rw); db.index["ZUUU02L"]=0; }
     Frame base{};
     base.s.lat=30.466; base.s.lon=103.894; base.s.trk_true=22;
@@ -61,6 +63,8 @@ int main(int argc,char** argv) {
     base.s.gs_kt=135; base.s.radio_alt_ft=2100; base.s.vs_fpm=-700;
     nd.fallback(base,db);
     std::ifstream data(argv[2],std::ios::binary);
+    const int foTop=calibra ? 755 : 1262;
+    NdStrip fo;
     bool ok=true;
     auto dispatch=[](XPLMDrawingPhase p,int before) {
         auto h=hooks.at(p);
@@ -72,11 +76,16 @@ int main(int argc,char** argv) {
         glClearColor(0,0,0,1);
         glClear(GL_COLOR_BUFFER_BIT);
         ok &= dispatch(xplm_Phase_Gauges,0);
-        if(i<3) for(int y:NdStrip::top) {
-            NdStrip strip;
-            if(!data.read(reinterpret_cast<char*>(strip.rgba.data()),strip.rgba.size())) ok=false;
-            glTexSubImage2D(GL_TEXTURE_2D,0,1000,4096-y-53,280,53,GL_RGBA,GL_UNSIGNED_BYTE,strip.rgba.data());
+        if(i<3) {
+            NdStrip capt;
+            if(!data.read(reinterpret_cast<char*>(capt.rgba.data()),capt.rgba.size()) ||
+               !data.read(reinterpret_cast<char*>(fo.rgba.data()),fo.rgba.size())) ok=false;
+            glTexSubImage2D(GL_TEXTURE_2D,0,layout.x,layout.height-layout.top-NdStrip::h,
+                NdStrip::w,NdStrip::h,GL_RGBA,GL_UNSIGNED_BYTE,capt.rgba.data());
         }
+        // Leave the FO title visible when CAPT goes blank.
+        glTexSubImage2D(GL_TEXTURE_2D,0,layout.x,layout.height-foTop-NdStrip::h,
+            NdStrip::w,NdStrip::h,GL_RGBA,GL_UNSIGNED_BYTE,fo.rgba.data());
         bind(fb,0);
         ok &= dispatch(xplm_Phase_Window,1);
         for(auto [name,expected]:{std::pair{0x8caa,0}, {0x8ca6,0}, {GL_PACK_ALIGNMENT,8}, {GL_PACK_ROW_LENGTH,300}}) {

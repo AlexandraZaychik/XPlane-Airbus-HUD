@@ -7,6 +7,8 @@
 107 RCDATA "resources/CalibraHUD.obj"
 108 RCDATA "resources/CalibraHUDGlass.obj"
 110 RCDATA "resources/arm.txt"
+111 RCDATA "resources/ToLissHUD.obj"
+112 RCDATA "resources/ToLissHUDGlass.obj"
 1 VERSIONINFO
 FILEVERSION 0,3,0,0
 PRODUCTVERSION 0,3,0,0
