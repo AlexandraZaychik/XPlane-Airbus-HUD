@@ -12,6 +12,9 @@ namespace port {
 // Never queue a burst of catch-up renders after a pause.
 struct RenderCadence {
     double next=-1;
+    bool peek(double now) const {
+        return !(now+.001<next);
+    }
     bool due(double now) {
         constexpr double period=1./60;
         if(now+.001<next) return false;
@@ -124,8 +127,8 @@ inline void vectorSymbol(hud::Batch& batch, const Frame& frame, const Model& mod
         if (showDh)
             batch.text(x,base+34,L"DH",28,hud::kMid,true);
     }
-    // CSN 13220: show BETA TARGET message below FPV when active (engine failure).
-    if(!frame.s.on_ground && frame.p.betaTarget) {
+    // CSN 13220: show beta target cue below FPV when active in normal/D1 (text wording inferred).
+    if(!frame.s.on_ground && frame.declutter!=2 && frame.p.betaTarget) {
         const double by=std::min(base+(showDh?64.:showRa?34.:0.),978.);
         batch.text(x,by,L"BETA TARGET",19,hud::kMid,true);
     }
@@ -182,6 +185,10 @@ struct Hud {
     Model model{settings};
     render::D2DRenderer renderer;
     Guidance guidance;
+    int lastCmdW=0, lastCmdH=0;
+    std::wstring lastCmdText;
+    std::vector<long long> lastQuantCmds;
+    std::vector<long long> scratchQuantCmds;
     Hud() {
         // Keep a faint contrast edge over bright scenery. The text halo
         // composites four times, so full opacity produces a heavy black rim.
@@ -193,7 +200,8 @@ struct Hud {
         settings.show_glide=false; // Draw the two Airbus segments in the aircraft frame.
         settings.show_tdz=false;
     }
-    bool render(Frame f, std::vector<uint8_t>& pixels) {
+    bool render(Frame f, std::vector<uint8_t>& pixels,
+                render::D2DRenderer::DirtyBox* dirty=nullptr, bool* unchanged=nullptr) {
         inputs.update(f);
         sources=applyPfd(f);
         guidance.update(f);
@@ -298,9 +306,22 @@ struct Hud {
         }
         const bool minimumVisible=settings.show_alt && Guidance::visibleSince(guidance.minimumAt,f.simTime);
         if(minimumVisible) {
-            const double minY=f.xwind ? shortMid+altHalf+30.
-                : (f.p.metric && std::isfinite(f.p.altitude) && f.p.altitude<=f.s.ind_alt_ft)
-                    ? tapeMid+fullSpan+164. : tapeMid+fullSpan+30.;
+            const double altMid=f.xwind?shortMid:tapeMid;
+            const double altSpan=f.xwind?altHalf:fullSpan;
+            const double altBot=altMid+altSpan;
+            const double targetY=altMid-(f.p.altitude-f.s.ind_alt_ft)*.32;
+            const bool hasTarget=std::isfinite(f.p.altitude);
+            const bool targetBelow=hasTarget && (f.xwind?targetY>altBot:targetY>altBot-17);
+            double minY;
+            if(f.xwind) {
+                minY=shortMid+altHalf+(!f.p.metric && targetBelow?62.:30.);
+            } else if(f.p.metric && hasTarget && f.p.altitude<=f.s.ind_alt_ft) {
+                minY=tapeMid+fullSpan+164.;
+            } else if(!f.p.metric && targetBelow) {
+                minY=tapeMid+fullSpan+108.;
+            } else {
+                minY=tapeMid+fullSpan+30.;
+            }
             b.text(1095,minY,L"MINIMUM",24,hud::kMid,true);
         }
         const double trend=std::isfinite(f.p.iasTrend)?f.p.iasTrend*10.
@@ -327,11 +348,16 @@ struct Hud {
         if(guidance.flag(1,f.simTime)) b.text(640,875,L"HDG",29,hud::kMid,true);
         if(guidance.flag(2,f.simTime)) b.text(126,520,L"SPD",32,hud::kMid,true);
         if(guidance.flag(3,f.simTime) && normal && !roll) b.text(1100,520,L"ALT",32,hud::kMid,true);
+        // CSN 13266 #23: Message Zone sits upper-center between roll scale/+5 deg and aircraft reference.
+        if(!guidance.message.empty() && Guidance::faultBright(guidance.messageAt,f.simTime)) {
+            const double msgSize=guidance.message.size()>12?24.:30.;
+            b.text(640,296,guidance.message,msgSize,hud::kMid,true);
+        }
         if(f.p.npa && !ground && !initialClimb && !reduced && !f.ls) nonPrecision(b,f,guidance);
         if(!ground && !initialClimb && !reduced && !f.ls) {
             if(guidance.reminderAt>=0) {
                 if(Guidance::visibleSince(guidance.reminderAt,f.simTime))
-                    b.text(64,785,L"LS",25,hud::kStart,true);
+                    b.text(64,812,L"LS",25,hud::kStart,true);
             } else vorInfo(b,f.p.vor);
         }
         if(ground) groundSymbols(b,f,guidance);
@@ -371,7 +397,24 @@ struct Hud {
             inverse.border=labels.border;
             hud::append_commands(commands,inverse,f.brightness);
         }
-        return renderer.render_to_memory(commands, f.width, f.height, pixels);
+        if(unchanged) {
+            scratchQuantCmds.resize(commands.cmds.size());
+            for(size_t i=0;i<commands.cmds.size();++i) {
+                const double v=commands.cmds[i];
+                scratchQuantCmds[i]=std::isfinite(v)?std::llround(v*1024.):0LL;
+            }
+            if(f.width==lastCmdW && f.height==lastCmdH &&
+               commands.text==lastCmdText && scratchQuantCmds==lastQuantCmds) {
+                *unchanged=true;
+                return true;
+            }
+            *unchanged=false;
+            lastCmdW=f.width;
+            lastCmdH=f.height;
+            lastCmdText=commands.text;
+            lastQuantCmds=scratchQuantCmds;
+        }
+        return renderer.render_to_memory(commands, f.width, f.height, pixels, dirty);
     }
 };
 }

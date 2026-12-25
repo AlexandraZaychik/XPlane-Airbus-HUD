@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import numpy as np
 import re
-from math import sin,cos,tau
+from math import sin,cos,tau,pi,hypot
 from PIL import Image,ImageFont,ImageDraw
 
 # Coordinates in metres in the cockpit_INN attachment frame, +Z aft.
@@ -309,6 +309,68 @@ def generate(folder,calibra=False):
         pane=pane.replace(b'BLEND_GLASS\n',b'BLEND_GLASS\n# A330 pane v3\n')
     (folder/'ToLissHUDGlass.obj').write_bytes(pane)
 
+def arm_blocker(m,src):
+    # Invisible ATTR_manip_noop solids matching ARM1_L in its local arm frame:
+    # x right, t perpendicular in YZ, s along the arm from pivot toward the frame.
+    dy,dz=src.position(LOCK)[1:]
+    length=hypot(dy,dz)
+    ct,st=-dy/length,-dz/length
+    def to_xyz(x,t,s): return (x,t*st-s*ct,-t*ct-s*st)
+    def add_quad(pts,out):
+        a,b,c,d=pts
+        n=np.cross(np.subtract(b,a),np.subtract(c,a))
+        # m.polygon emits X-Plane CW triangles (cross(v2-v0, v1-v0) opposite outward n).
+        if np.dot(n,out)<0: pts=pts[::-1]
+        m.polygon(pts,out)
+    def add_cap(pts,out):
+        a,b,c=pts[:3]
+        n=np.cross(np.subtract(b,a),np.subtract(c,a))
+        if np.dot(n,out)<0: pts=pts[::-1]
+        m.polygon(pts,out)
+    def prism_x(x0,x1,ring):
+        left=[to_xyz(x0,t,s) for t,s in ring]
+        right=[to_xyz(x1,t,s) for t,s in ring]
+        add_cap(left,(-1,0,0))
+        add_cap(right,(1,0,0))
+        for j in range(len(ring)):
+            k=(j+1)%len(ring)
+            t0,s0=ring[j]; t1,s1=ring[k]
+            dt,ds=t1-t0,s1-s0
+            out=np.array(to_xyz(0,ds,-dt))
+            mid=np.mean([left[j],left[k],right[k],right[j]],axis=0)
+            c=np.mean(left+right,axis=0)
+            if np.dot(out,mid-c)<0: out=-out
+            add_quad([left[j],left[k],right[k],right[j]],tuple(out/np.linalg.norm(out)))
+    def prism_t(t0,t1,poly_xs):
+        n0=tuple(to_xyz(0,-1,0))
+        n1=tuple(to_xyz(0,1,0))
+        p0=[to_xyz(x,t0,s) for x,s in poly_xs]
+        p1=[to_xyz(x,t1,s) for x,s in poly_xs]
+        add_cap(p0,n0)
+        add_cap(p1,n1)
+        c=np.mean(p0+p1,axis=0)
+        for j in range(len(poly_xs)):
+            k=(j+1)%len(poly_xs)
+            x0,s0=poly_xs[j]; x1,s1=poly_xs[k]
+            out=np.array(to_xyz(-(s1-s0),0,x1-x0))
+            mid=np.mean([p0[j],p0[k],p1[k],p1[j]],axis=0)
+            if np.dot(out,mid-c)<0: out=-out
+            add_quad([p0[j],p0[k],p1[k],p1[j]],tuple(out/np.linalg.norm(out)))
+    # Main arm blade (rounded stadium, stays inside the stow_toggle X bounds at the lock).
+    blade=[]
+    for i in range(9):
+        a=-pi+pi*i/8
+        blade.append((.0255*cos(a),.0255*sin(a)))
+    for i in range(9):
+        a=pi*i/8
+        blade.append((.0255*cos(a),.200+.0255*sin(a)))
+    prism_x(-.0278,-.0120,blade)
+    # Upper pivot boss cylinder.
+    boss=[(.0255*cos(tau*i/16),.0255*sin(tau*i/16)) for i in range(16)]
+    prism_x(-.1295,-.0406,boss)
+    # Tapered gusset between pivot boss and main blade.
+    prism_t(-.0255,.0255,[(-.085,.010),(-.0278,.010),(-.0278,.0594),(-.062,.0594)])
+
 def patch_cockpit(data,calibra=False):
     text=data.decode('latin1').replace('\r\n','\n')
     counts=re.search(r'POINT_COUNTS\s+(\d+)\s+0\s+0\s+(\d+)',text)
@@ -326,7 +388,10 @@ def patch_cockpit(data,calibra=False):
     m.flush('ANIM_end',*src.joint(ARM),*src.joint(LOCK))
     m.box(0,0,0,.044,.057,.092)
     m.flush('ATTR_manip_command button ToLissHUD/stow_toggle Stow / deploy HUD')
-    m.flush('ANIM_end','ANIM_end','ATTR_manip_none','ATTR_draw_enable')
+    m.flush('ANIM_end')
+    arm_blocker(m,src)
+    m.flush('ATTR_manip_noop')
+    m.flush('ANIM_end','ATTR_manip_none','ATTR_draw_enable')
     if calibra: m.flush("ANIM_end")
     text=text[:counts.start()]+f'POINT_COUNTS {v+len(m.v)} 0 0 {i+len(m.i)}'+text[counts.end():]
     end=max(t.end() for t in re.finditer(r'^IDX.*$',text,re.M))

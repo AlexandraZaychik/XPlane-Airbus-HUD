@@ -4,6 +4,7 @@ OBJ
 
 GLOBAL_cockpit_lit
 TEXTURE CalibraHUD.png
+GLOBAL_specular 0.65
 BLEND_GLASS
 # A330 pane v3
 POINT_COUNTS 468 0 0 468

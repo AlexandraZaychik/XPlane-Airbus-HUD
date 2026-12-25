@@ -73,17 +73,17 @@ inline void setNpaGuidance(Frame& f,const std::string& active,GpsPrimary primary
 template<class Reader>
 void readA330Approach(Frame& f,Reader& reader,GpsPrimary primary,bool finalApp) {
     if(f.ls || f.goAround || f.s.on_ground || !f.fmsApproach) return;
-    auto n=[&](const char* key){return reader.number(key,absent);};
-    const bool approach=n("sim/cockpit2/radios/indicators/ian_mode")==2 &&
-                        n("sim/cockpit/radios/gps_cdi_sensitivity")>=5;
+    const bool approach=readNum<"sim/cockpit2/radios/indicators/ian_mode">(reader,absent)==2 &&
+                        readNum<"sim/cockpit/radios/gps_cdi_sensitivity">(reader,absent)>=5;
     if(!finalApp && !approach) return;
-    f.fasId=trim(reader.layer("sim/cockpit2/radios/indicators/fas_id"));
+    char fasBuf[96];
+    f.fasId=std::string(trimView(readText<"sim/cockpit2/radios/indicators/fas_id">(reader,fasBuf)));
     f.p.npa=true;
-    f.p.npaValid=n("sim/cockpit/radios/gps_fromto")==1 && primary!=GpsPrimary::Lost;
+    f.p.npaValid=readNum<"sim/cockpit/radios/gps_fromto">(reader,absent)==1 && primary!=GpsPrimary::Lost;
     if(f.p.npaValid) {
-        f.p.ldev=checked(n("sim/cockpit2/radios/indicators/gps_hdef_dots_pilot"),-10,10);
-        if(n("sim/cockpit/radios/gps_has_glideslope")==1)
-            f.p.vdev=checked(n("sim/cockpit/radios/gps_vdef_dot"),-10,10);
+        f.p.ldev=checked(readNum<"sim/cockpit2/radios/indicators/gps_hdef_dots_pilot">(reader,absent),-10,10);
+        if(readNum<"sim/cockpit/radios/gps_has_glideslope">(reader,absent)==1)
+            f.p.vdev=checked(readNum<"sim/cockpit/radios/gps_vdef_dot">(reader,absent),-10,10);
     }
     setNpaGuidance(f,finalApp?"FINAL APP":"",primary);
 }
@@ -169,6 +169,14 @@ inline bool flsGuidance(const Frame& f) {
 }
 // The captain can display FLS while the FMA still reads DES / NAV.
 // FLS1ID identifies a target, not an APPR engagement or a validity bit.
+inline bool isRunwayTargetId(std::string_view s) {
+    if(s.size()!=6 && s.size()!=7) return false;
+    for(size_t i=0;i<4;++i) if(s[i]<'A' || s[i]>'Z') return false;
+    if(s[4]<'0' || s[4]>'9' || s[5]<'0' || s[5]>'9') return false;
+    const int rwy=(s[4]-'0')*10+(s[5]-'0');
+    if(rwy<1 || rwy>36) return false;
+    return s.size()==6 || s[6]=='L' || s[6]=='C' || s[6]=='R';
+}
 inline bool flsIndicated(const Frame& f) {
     if(flsGuidance(f)) return true;
     if(!f.toliss || !f.ls || f.p.npa || f.goAround || f.ndIls || f.ndGls ||
@@ -176,8 +184,7 @@ inline bool flsIndicated(const Frame& f) {
     if(!f.airport.empty() && !f.flsId.starts_with(f.airport)) return false;
     if(!f.runway.empty() && f.flsId.substr(4)!=f.runway) return false;
     if(f.procedure.empty() && !f.p.ident.empty()) return false;
-    static const std::regex target("[A-Z]{4}(0[1-9]|[12][0-9]|3[0-6])[LCR]?");
-    return std::regex_match(f.flsId,target);
+    return isRunwayTargetId(f.flsId);
 }
 // CSN 24508 figures 121-124. A radio LOC with F-G/S stays single.
 enum class LandingMode { Radio, Floc, LocFls, BackCourse, BackCourseFls };
@@ -266,6 +273,8 @@ struct Guidance {
     double reminderAt=-1, stationAt=-1, locAt=-1, gsAt=-1, ilsFreqAt=-1;
     double ldevAt=-1, vdevAt=-1, ldevConflictAt=-1, vdevConflictAt=-1;
     double tailStrikeAt=-1;
+    double pullUpAt=-1, stallAt=-1, disconnectApAt=-1, windshearAt=-1, wsAheadAt=-1, messageAt=-1;
+    std::wstring message;
     std::wstring stationFlag;
     static bool faultBright(double at,double t) {
         return at>=0 && (t-at>=9 || blinkOn(t-at));
@@ -375,6 +384,29 @@ struct Guidance {
         crossing(cat && ra>=100 && (has(L"G/S")||land) && std::abs(f.p.gs)>.25,gsScaleSince);
         if(air && !airborne && last>=0) lift=t;
         airTime=air?t-lift:0;
+        // CSN 13266 #23 (Message Zone, A320 + LR/Calibra A330): documented datarefs / exact FCOM rules.
+        const bool pullUpActive=air && f.p.gpwsPullUp;
+        const bool wsActive=air && f.p.windshear;
+        const bool wsAheadActive=air && f.p.windshearAhead;
+        // Alternate/Direct law exposes VSW (stallMode) 5 s after liftoff; XP/A333 annunciators cover other triggers.
+        const bool vswStall=f.p.stallMode && air && airTime>=5 &&
+                            f.p.iasOK && std::isfinite(f.p.stall) && s.ias_kt>=30 && s.ias_kt<=f.p.stall;
+        // CSN 13266 #23: reactive WINDSHEAR suppresses STALL STALL.
+        const bool stallActive=air && !wsActive && (f.p.stallWarning || vswStall);
+        const bool cat1=has(L"CAT 1") || has(L"CAT1");
+        const bool disconnectApActive=descent && f.ap && ra>=0 && ra<150 && (fls || cat1);
+        crossing(wsActive,windshearAt);
+        crossing(pullUpActive,pullUpAt);
+        crossing(stallActive,stallAt);
+        crossing(wsAheadActive,wsAheadAt);
+        crossing(disconnectApActive,disconnectApAt);
+        // Priority: reactive windshear > terrain escape > stall recovery > predictive windshear > disconnect AP.
+        if(windshearAt>=0) { message=L"WINDSHEAR"; messageAt=windshearAt; }
+        else if(pullUpAt>=0) { message=L"PULL UP"; messageAt=pullUpAt; }
+        else if(stallAt>=0) { message=L"STALL STALL"; messageAt=stallAt; }
+        else if(wsAheadAt>=0) { message=L"W/S AHEAD"; messageAt=wsAheadAt; }
+        else if(disconnectApAt>=0) { message=L"DISCONNECT AP FOR LDG"; messageAt=disconnectApAt; }
+        else { message.clear(); messageAt=-1; }
         // Keep the filtered fallback warm even when the native ASI rate is available.
         constexpr double mpsPerKnot=1852./3600.;
         const double gs=s.gs_kt*mpsPerKnot;

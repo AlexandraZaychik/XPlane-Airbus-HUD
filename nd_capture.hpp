@@ -103,14 +103,21 @@ struct NdCapture {
         glGetIntegerv(0x8caa,&bound);
         bool ok=GLuint(bound)==id && check(read)==0x8cd5;
         if(ok) {
-            glPushClientAttrib(GL_CLIENT_PIXEL_STORE_BIT);
-            glPixelStorei(GL_PACK_ALIGNMENT,1);
-            glPixelStorei(GL_PACK_ROW_LENGTH,0);
-            glPixelStorei(GL_PACK_SKIP_ROWS,0);
-            glPixelStorei(GL_PACK_SKIP_PIXELS,0);
+            GLint align=4,rowLen=0,skipRows=0,skipPixels=0;
+            glGetIntegerv(GL_PACK_ALIGNMENT,&align);
+            glGetIntegerv(GL_PACK_ROW_LENGTH,&rowLen);
+            glGetIntegerv(GL_PACK_SKIP_ROWS,&skipRows);
+            glGetIntegerv(GL_PACK_SKIP_PIXELS,&skipPixels);
+            if(align!=1) glPixelStorei(GL_PACK_ALIGNMENT,1);
+            if(rowLen!=0) glPixelStorei(GL_PACK_ROW_LENGTH,0);
+            if(skipRows!=0) glPixelStorei(GL_PACK_SKIP_ROWS,0);
+            if(skipPixels!=0) glPixelStorei(GL_PACK_SKIP_PIXELS,0);
             glReadPixels(viewport[0]+layout.x,viewport[1]+layout.height-layout.top-NdStrip::h,
                 NdStrip::w,NdStrip::h,GL_RGBA,GL_UNSIGNED_BYTE,input->strip.rgba.data());
-            glPopClientAttrib();
+            if(align!=1) glPixelStorei(GL_PACK_ALIGNMENT,align);
+            if(rowLen!=0) glPixelStorei(GL_PACK_ROW_LENGTH,rowLen);
+            if(skipRows!=0) glPixelStorei(GL_PACK_SKIP_ROWS,skipRows);
+            if(skipPixels!=0) glPixelStorei(GL_PACK_SKIP_PIXELS,skipPixels);
         }
         bind(read,old);
         if(!ok) return;

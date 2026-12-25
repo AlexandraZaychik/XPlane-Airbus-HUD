@@ -40,9 +40,10 @@ inline void vorInfo(Canvas& b,const Pfd::Vor& v) {
     double freq=std::isfinite(v.freq)?v.freq:v.dmeFreq;
     if(id.empty() && std::isfinite(freq)) id=digits(freq,L"%.2f");
     if(id.empty()) return;
-    b.text(64,758,L"VOR"+std::to_wstring(v.receiver),23,hud::kStart,true);
-    b.text(64,785,id,23,hud::kStart,true);
-    if(std::isfinite(v.distance)) b.text(64,812,digits(v.distance,L"%.1f")+L" NM",23,hud::kStart,true);
+    // Keep station block clear below the Mach slot (CSN 13266 illus 002 / FBW y=752).
+    b.text(64,785,L"VOR"+std::to_wstring(v.receiver),23,hud::kStart,true);
+    b.text(64,812,id,23,hud::kStart,true);
+    if(std::isfinite(v.distance)) b.text(64,839,digits(v.distance,L"%.1f")+L" NM",23,hud::kStart,true);
 }
 inline void landingScale(Canvas& b,const Frame& f,const Guidance& g,bool horizontalOnly) {
     const auto& p=f.p;
@@ -124,26 +125,26 @@ inline void landingScale(Canvas& b,const Frame& f,const Guidance& g,bool horizon
     // CSN 24508 figures 137-139. Do not display a tuned ILS as an FLS facility.
     if(!g.stationFlag.empty()) {
         if(Guidance::faultBright(g.stationAt,f.simTime))
-            b.text(64,785,g.stationFlag,23,hud::kStart,true);
+            b.text(64,812,g.stationFlag,23,hud::kStart,true);
     } else if(flsVertical(mode)) {
         if(f.flsAnchor && std::isfinite(f.procedureFpa)) {
             const auto& anchor=*f.flsAnchor;
             auto id=(anchor.endpoint?std::string("EP"):f.airport)+f.runway;
-            b.text(64,758,std::wstring(id.begin(),id.end()),23,hud::kStart,true);
-            b.text(64,785,digits(-f.procedureFpa,L"%.1f")+L"\u00b0",23,hud::kStart,true);
+            b.text(64,785,std::wstring(id.begin(),id.end()),23,hud::kStart,true);
+            b.text(64,812,digits(-f.procedureFpa,L"%.1f")+L"\u00b0",23,hud::kStart,true);
             double nm=std::hypot(anchor.position.x,anchor.position.y)/1852.;
-            b.text(64,812,digits(nm,L"%.1f")+L" NM",23,hud::kStart,true);
+            b.text(64,839,digits(nm,L"%.1f")+L" NM",23,hud::kStart,true);
         }
     } else if(gls) {
         const auto id=p.channel>0 && !p.ident.empty() ? p.ident : !f.glsIdent.empty() ? f.glsIdent : p.ident;
         const int ch=p.channel>0 ? p.channel : f.glsChannel;
-        if(!id.empty()) b.text(64,758,id,23,hud::kStart,true);
-        if(ch>0) b.text(64,785,digits(ch,L"%05.0f"),23,hud::kStart,true);
-        if(std::isfinite(p.dme)) b.text(64,812,digits(p.dme,L"%.1f")+L" NM",23,hud::kStart,true);
+        if(!id.empty()) b.text(64,785,id,23,hud::kStart,true);
+        if(ch>0) b.text(64,812,digits(ch,L"%05.0f"),23,hud::kStart,true);
+        if(std::isfinite(p.dme)) b.text(64,839,digits(p.dme,L"%.1f")+L" NM",23,hud::kStart,true);
     } else {
-        if(!p.ident.empty()) b.text(64,758,p.ident,23,hud::kStart,true);
-        if(std::isfinite(p.freq)) b.text(64,785,digits(p.freq,L"%.2f"),23,hud::kStart,true);
-        if(std::isfinite(p.dme)) b.text(64,812,digits(p.dme,L"%.1f")+L" NM",23,hud::kStart,true);
+        if(!p.ident.empty()) b.text(64,785,p.ident,23,hud::kStart,true);
+        if(std::isfinite(p.freq)) b.text(64,812,digits(p.freq,L"%.2f"),23,hud::kStart,true);
+        if(std::isfinite(p.dme)) b.text(64,839,digits(p.dme,L"%.1f")+L" NM",23,hud::kStart,true);
     }
     const bool hasGlsCourse=gls && (std::isfinite(f.glsCourse) || p.channel>0);
     const double course=mode==LandingMode::Floc && f.flsAnchor ? f.flsAnchor->trueCourse :
@@ -456,7 +457,7 @@ inline void tapes(Canvas& b,hud::Scene& bugFill,hud::Scene& inverse,const Frame&
                 b.fill({{x-15,tip},{x-20,base},{x-10,base}},true);
             }
         }
-        if(!reduced && s.mach>.5) b.text(x,tapeMid+fullSpan+83,digits(s.mach,L"%.3f").substr(1),26,hud::kMid,true);
+        if(!reduced && s.mach>.5) b.text(x,tapeMid+fullSpan+60,digits(s.mach,L"%.3f").substr(1),26,hud::kMid,true);
     }
     double target=targetSpeed(f),y=pos(target);
     // CSN 13253 fig 005 / 13256 fig 006: hollow V2 box in Taxi, plain text above tape in Takeoff.
@@ -597,19 +598,6 @@ inline void reverserSymbols(Canvas& b,const Frame& f,double fx,double fy) {
         }
     }
 }
-// CSN 13220 fig 007: solid sideslip trapezoid for beta target (engine failure).
-inline void betaTargetSymbol(Canvas& b,const Frame& f,double rollDy) {
-    const auto& s=f.s;
-    const double cx=640., cy=329.143, dy=rollDy*36.5714;
-    const double ang=rad(s.bank_deg), ca=std::cos(ang), sa=std::sin(ang);
-    auto rot=[&](double qx,double qy) {
-        const double rx=qx-cx, ry=qy-cy;
-        return Vec2{cx+rx*ca-ry*sa,cy+rx*sa+ry*ca+dy};
-    };
-    const double slipK=std::clamp((s.ias_kt-30.)/20.,0.,1.);
-    const double slip=std::clamp(s.beta_deg*6.*slipK,-30.,30.);
-    b.fill({rot(629+slip,164.85),rot(621+slip,181),rot(659+slip,181.07),rot(651+slip,164.85)},true);
-}
 // CSN 13223 fig 002: hollow downward V whose bottom apex sits at the compressed-gear tailstrike pitch limit.
 inline void tailStrikeIndicator(Canvas& b,const Frame& f,const Guidance& g) {
     if(!g.tailStrikeBright(f.simTime)) return;
@@ -692,7 +680,10 @@ inline void groundSymbols(Canvas& b,const Frame& f,const Guidance& g) {
         b.text(141,tapeMid+fullSpan+(targetBelow?56.:30.),L"DECEL",24,hud::kMid,true);
     }
     double y=tapeMid+std::clamp(-g.accel*42.,0.,210.);
-    if(f.p.brake==1 || f.p.brake==2 || f.p.brake==3) {
+    if(f.phase==Phase::Rejected && f.p.brake==3) {
+        // CSN 00013243.0005001 figs 014/016: unboxed RTO below the deceleration arrow tip.
+        b.text(207,y+28,L"RTO",24,hud::kMid,true);
+    } else if(f.p.brake==1 || f.p.brake==2 || f.p.brake==3) {
         const std::wstring label=f.p.brake==1?L"LOW":f.p.brake==2?L"MED":L"MAX";
         box(b,268,y-9,30,16);
         b.text(268,y,label,24,hud::kMid,true);

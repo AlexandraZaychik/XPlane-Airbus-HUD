@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include <regex>
+#include <cctype>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace port {
-inline std::string trim(std::string s) {
-    auto start=s.find_first_not_of(" ");
-    return start==s.npos?"":s.substr(start,s.find_last_not_of(" ")-start+1);
+inline std::string_view trimView(std::string_view s) {
+    auto start=s.find_first_not_of(' ');
+    return start==s.npos?std::string_view{}:s.substr(start,s.find_last_not_of(' ')-start+1);
 }
-inline void mergeLayer(std::string& out,const std::string& layer) {
+inline std::string trim(std::string s) {
+    auto v=trimView(s);
+    return std::string(v);
+}
+inline void mergeLayer(std::string& out,std::string_view layer) {
     if (out.size()<layer.size()) out.resize(layer.size(),' ');
     for (size_t i=0;i<layer.size();++i) {
         if (layer[i]==' ') continue;
@@ -17,17 +22,19 @@ inline void mergeLayer(std::string& out,const std::string& layer) {
     }
 }
 enum class GpsPrimary { Unknown, Available, Lost };
-inline GpsPrimary gpsMessage(const std::string& line) {
+inline GpsPrimary gpsMessage(std::string_view line) {
     if(line.find("GPS")==line.npos) return GpsPrimary::Unknown;
-    std::string msg;
+    char msg[128];
+    size_t len=0;
     for(char ch:line) {
-        if(ch==' ' && (msg.empty() || msg.back()==' ')) continue;
-        msg+=ch;
+        if(ch==' ' && (len==0 || msg[len-1]==' ')) continue;
+        if(len<sizeof(msg)) msg[len++]=ch;
     }
-    if(!msg.empty() && msg.back()==' ') msg.pop_back();
-    if(msg.find("GPS PRIMARY LOST")!=msg.npos) return GpsPrimary::Lost;
+    if(len>0 && msg[len-1]==' ') --len;
+    std::string_view sv(msg,len);
+    if(sv.find("GPS PRIMARY LOST")!=sv.npos) return GpsPrimary::Lost;
     // Never clear a latched loss on partial, conflicting or unrelated text.
-    return msg=="GPS PRIMARY" ? GpsPrimary::Available : GpsPrimary::Unknown;
+    return sv=="GPS PRIMARY" ? GpsPrimary::Available : GpsPrimary::Unknown;
 }
 struct Screen {
     std::string title,subtitle,label6,cont6,label1,cont1,markers;
@@ -56,28 +63,44 @@ struct Destination {
     std::string confirmed, pending;
     int consecutive=0;
     void observe(const Screen& a,const Screen& b) {
-        static const std::regex endpoint("^([A-Z]{4})([0-9]{1,2}[LCR]?)?( +.*)?$");
+        auto parseEndpoint=[](std::string_view text,std::string& idOut,std::string& rwyOut)->bool {
+            if(text.size()<4) return false;
+            for(size_t i=0;i<4;++i)
+                if(text[i]<'A' || text[i]>'Z') return false;
+            size_t pos=4, digitsStart=4;
+            while(pos<text.size() && pos-digitsStart<2 && text[pos]>='0' && text[pos]<='9') ++pos;
+            if(pos>digitsStart && pos<text.size() && (text[pos]=='L' || text[pos]=='C' || text[pos]=='R')) ++pos;
+            const size_t nameEnd=pos;
+            if(pos<text.size() && text[pos]!=' ') return false;
+            idOut.assign(text.substr(0,4));
+            rwyOut.assign(text.substr(4,nameEnd-4));
+            return true;
+        };
         std::optional<std::string> candidate;
         bool conflict=false;
         std::string init;
         for (auto* screen:{&a,&b}) {
             const auto& s=*screen;
-            auto flags=s.title+" "+s.subtitle+" "+s.markers;
-            if (flags.find("TMPY")!=flags.npos || flags.find("TEMPY")!=flags.npos ||
-                flags.find("SEC")!=flags.npos || flags.find('?')!=flags.npos) continue;
+            const bool badFlags=
+                s.title.find("TMPY")!=s.title.npos || s.subtitle.find("TMPY")!=s.subtitle.npos || s.markers.find("TMPY")!=s.markers.npos ||
+                s.title.find("TEMPY")!=s.title.npos || s.subtitle.find("TEMPY")!=s.subtitle.npos || s.markers.find("TEMPY")!=s.markers.npos ||
+                s.title.find("SEC")!=s.title.npos || s.subtitle.find("SEC")!=s.subtitle.npos || s.markers.find("SEC")!=s.markers.npos ||
+                s.title.find('?')!=s.title.npos || s.subtitle.find('?')!=s.subtitle.npos || s.markers.find('?')!=s.markers.npos;
+            if (badFlags) continue;
             if (s.title=="INIT" && s.label1.find("FROM/TO")!=s.label1.npos) {
                 auto pos=s.cont1.rfind('/');
                 if (pos!=s.cont1.npos && pos+5<=s.cont1.size()) init=s.cont1.substr(pos+1,4);
             }
             if (!s.label6.starts_with("DEST") ||
                 (!s.subtitle.starts_with("FROM") && s.label6.find("DIST")==s.label6.npos)) continue;
-            std::smatch m;
-            std::string value;
-            if (std::regex_match(s.cont6,m,endpoint)) {
-                auto id=m[1].str(), name=m[2].str();
+            std::string id, name, value;
+            if (parseEndpoint(s.cont6,id,name)) {
                 if (!name.empty() && id!="PPOS" && id!="NONE") {
-                    int n=std::stoi(name);
-                    if (name.size()==1 || (name.size()==2 && !std::isdigit(name[1]))) name="0"+name;
+                    int n=(name[0]-'0');
+                    if (name.size()>=2 && std::isdigit(static_cast<unsigned char>(name[1])))
+                        n=n*10+(name[1]-'0');
+                    else
+                        name="0"+name;
                     if (n>=1 && n<=36) value=id+name;
                 }
             }

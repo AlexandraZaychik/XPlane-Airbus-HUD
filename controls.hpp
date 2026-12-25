@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include <XPLMMenus.h>
 #include <XPLMUtilities.h>
 
 namespace port {
@@ -33,7 +32,7 @@ struct Controls {
         if (cmd==c.keys[4].ref) write(&c.brightness,c.brightness-.05f);
         return 1;
     }
-    void start(XPLMMenuID menu) {
+    void start() {
         const char* names[]={"ToLissHUD/brightness","ToLissHUD/stow","ToLissHUD/xwind_active","ToLissHUD/pressed"};
         float* values[]={&brightness,&stow,&xwind,&pressed};
         for (int i=0;i<4;i++) access[i]=XPLMRegisterDataAccessor(names[i],xplmType_Float,i==0,
@@ -41,7 +40,6 @@ struct Controls {
             nullptr,nullptr,values[i],values[i]);
         for (auto& key:keys) {
             key.ref=XPLMCreateCommand(key.name,key.label);
-            XPLMAppendMenuItemWithCommand(menu,key.label,key.ref);
             XPLMRegisterCommandHandler(key.ref,handle,1,this);
         }
     }

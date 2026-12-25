@@ -17,6 +17,8 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <string_view>
+#include <unordered_map>
 
 #include "terrain/terrain_gpu.h"
 
@@ -119,6 +121,41 @@ struct D2DRenderer::Impl {
   ComPtr<ID2D1SolidColorBrush> brush;
   ComPtr<ID2D1StrokeStyle1> solid, dashed;
   std::map<int, ComPtr<IDWriteTextFormat>> fonts;
+  struct TextKey {
+    int fontKey;
+    std::wstring text;
+  };
+  struct TextKeyHash {
+    using is_transparent = void;
+    size_t operator()(const TextKey& k) const noexcept {
+      return std::hash<std::wstring_view>{}(k.text) ^ (static_cast<size_t>(k.fontKey) * 0x9e3779b97f4a7c15ULL);
+    }
+    size_t operator()(const std::pair<int, std::wstring_view>& k) const noexcept {
+      return std::hash<std::wstring_view>{}(k.second) ^ (static_cast<size_t>(k.first) * 0x9e3779b97f4a7c15ULL);
+    }
+  };
+  struct TextKeyEq {
+    using is_transparent = void;
+    bool operator()(const TextKey& a, const TextKey& b) const noexcept {
+      return a.fontKey == b.fontKey && a.text == b.text;
+    }
+    bool operator()(const TextKey& a, const std::pair<int, std::wstring_view>& b) const noexcept {
+      return a.fontKey == b.first && a.text == b.second;
+    }
+    bool operator()(const std::pair<int, std::wstring_view>& a, const TextKey& b) const noexcept {
+      return a.first == b.fontKey && a.second == b.text;
+    }
+  };
+  struct CachedLayout {
+    ComPtr<IDWriteTextLayout> layout;
+    float width = 0.0f;
+    float baseline = 0.0f;
+  };
+  std::unordered_map<TextKey, CachedLayout, TextKeyHash, TextKeyEq> layoutCache;
+  std::vector<float> cmdFloats;
+  std::vector<Line> scratchLines;
+  std::vector<Fill> scratchFills;
+  std::vector<Text> scratchTexts;
   // Feathered clips (op 7): one blur effect per mask of a frame. A mask's brush draws from its effect's output, so
   // a shared effect left every mask with the last one's shape (11/22: the terrain border came out as the HUD's).
   std::vector<ComPtr<ID2D1Effect>> blurs;
@@ -264,6 +301,7 @@ struct D2DRenderer::Impl {
   void release_device() {
     terrain.release();
     fill_bmp = nullptr;
+    layoutCache.clear();
     fonts.clear();
     masks.clear();
     blurs.clear();
@@ -296,6 +334,28 @@ struct D2DRenderer::Impl {
     f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     fonts[key] = f;
     return f.Get();
+  }
+
+  const CachedLayout* text_layout(float px, const wchar_t* s, int len) {
+    const int key = static_cast<int>(std::lround(px * 4.0f));
+    const std::wstring_view sv(s, static_cast<size_t>(len));
+    auto it = layoutCache.find(std::pair<int, std::wstring_view>{key, sv});
+    if (it != layoutCache.end()) return &it->second;
+    IDWriteTextFormat* f = font(px);
+    if (!f) return nullptr;
+    CachedLayout entry;
+    if (FAILED(dw->CreateTextLayout(s, static_cast<UINT32>(len), f, 4096.0f, 1024.0f, &entry.layout))) return nullptr;
+    if (tabular) entry.layout->SetTypography(tabular.Get(), {0, static_cast<UINT32>(len)});
+    DWRITE_TEXT_METRICS tm{};
+    if (FAILED(entry.layout->GetMetrics(&tm))) return nullptr;
+    DWRITE_LINE_METRICS lm{};
+    UINT32 nl = 0;
+    if (FAILED(entry.layout->GetLineMetrics(&lm, 1, &nl))) return nullptr;
+    entry.width = tm.widthIncludingTrailingWhitespace;
+    entry.baseline = lm.baseline;
+    if (layoutCache.size() >= 1024) layoutCache.clear();
+    auto [ins, _] = layoutCache.emplace(TextKey{key, std::wstring(sv)}, std::move(entry));
+    return &ins->second;
   }
 
   ComPtr<ID2D1PathGeometry> geometry(const std::vector<D2D1_POINT_2F>& p, bool closed, bool filled) {
@@ -347,17 +407,9 @@ struct D2DRenderer::Impl {
     c->GetTransform(&base);
     for (auto& t : texts) {
       if (t.start < 0 || t.start + t.len > nstr || t.len <= 0) continue;
-      IDWriteTextFormat* f = font(t.px);
-      if (!f) continue;
-      ComPtr<IDWriteTextLayout> lay;
-      if (FAILED(dw->CreateTextLayout(str + t.start, static_cast<UINT32>(t.len), f, 4096.0f, 1024.0f, &lay))) continue;
-      if (tabular) lay->SetTypography(tabular.Get(), {0, static_cast<UINT32>(t.len)});
-      DWRITE_TEXT_METRICS tm;
-      lay->GetMetrics(&tm);
-      DWRITE_LINE_METRICS lm;
-      UINT32 nl = 0;
-      lay->GetLineMetrics(&lm, 1, &nl);
-      const float wdt = tm.widthIncludingTrailingWhitespace;
+      const CachedLayout* cached = text_layout(t.px, str + t.start, t.len);
+      if (!cached) continue;
+      const float wdt = cached->width;
       const float dx = t.align == 0 ? 0.0f : (t.align == 1 ? -wdt / 2 : -wdt);
       float x0, y0;
       if (t.ang != 0.0f) {
@@ -368,12 +420,13 @@ struct D2DRenderer::Impl {
         x0 = t.x + dx;
         y0 = t.y + t.dy;
       }
-      y0 -= lm.baseline;  // positions are baselines
+      y0 -= cached->baseline;  // positions are baselines
+      IDWriteTextLayout* lay = cached->layout.Get();
       brush->SetColor(st.halo);
       const float off[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
-      for (auto& o : off) c->DrawTextLayout(D2D1::Point2F(x0 + o[0], y0 + o[1]), lay.Get(), brush.Get());
+      for (auto& o : off) c->DrawTextLayout(D2D1::Point2F(x0 + o[0], y0 + o[1]), lay, brush.Get());
       brush->SetColor(st.green);
-      c->DrawTextLayout(D2D1::Point2F(x0, y0), lay.Get(), brush.Get());
+      c->DrawTextLayout(D2D1::Point2F(x0, y0), lay, brush.Get());
       if (t.ang != 0.0f) c->SetTransform(base);
     }
     lines.clear();
@@ -456,9 +509,12 @@ struct D2DRenderer::Impl {
 
   // Draws a command stream into the device context's current target (between BeginDraw / EndDraw).
   void draw_cmds(const float* cm, int n, const wchar_t* str, int nstr) {
-    std::vector<Line> lines;
-    std::vector<Fill> fills;
-    std::vector<Text> texts;
+    auto& lines = scratchLines;
+    auto& fills = scratchFills;
+    auto& texts = scratchTexts;
+    lines.clear();
+    fills.clear();
+    texts.clear();
     Style st;
     int clips = 0;
     size_t mask_i = 0;
@@ -571,10 +627,9 @@ struct D2DRenderer::Impl {
 };
 
 namespace {
-std::vector<float> to_floats(const hud::CommandList& cl) {
-  std::vector<float> f(cl.cmds.size());
+void fill_floats(const hud::CommandList& cl, std::vector<float>& f) {
+  f.resize(cl.cmds.size());
   for (size_t i = 0; i < f.size(); ++i) f[i] = static_cast<float>(cl.cmds[i]);
-  return f;
 }
 }  // namespace
 
@@ -667,7 +722,8 @@ HWND D2DRenderer::hwnd() const { return d_->hwnd; }
 bool D2DRenderer::frame(const hud::CommandList& cl) {
   if (!d_->dc || !d_->swap) return false;
   if (cl.cmds.empty() && d_->blank) return true;  // nothing to draw and the screen is already clear
-  const auto f = to_floats(cl);
+  fill_floats(cl, d_->cmdFloats);
+  const auto& f = d_->cmdFloats;
   d_->prepare(f.data(), static_cast<int>(f.size()), d_->w, d_->h);
   d_->dc->BeginDraw();
   d_->draw_cmds(f.data(), static_cast<int>(f.size()), cl.text.c_str(), static_cast<int>(cl.text.size()));
@@ -682,7 +738,8 @@ bool D2DRenderer::frame(const hud::CommandList& cl) {
   return true;
 }
 
-bool D2DRenderer::render_to_memory(const hud::CommandList& cl, int w, int h, std::vector<std::uint8_t>& out) {
+bool D2DRenderer::render_to_memory(const hud::CommandList& cl, int w, int h, std::vector<std::uint8_t>& out,
+                                   DirtyBox* dirty) {
   if (!d_->dc) return false;
   // draw_cmds clears the entire surface. Replace the pair only after both
   // allocations succeed, and release it with the owning device.
@@ -710,7 +767,8 @@ bool D2DRenderer::render_to_memory(const hud::CommandList& cl, int w, int h, std
     tgt.Swap(newTarget);
     cpu.Swap(newReadback);
   }
-  const auto f = to_floats(cl);
+  fill_floats(cl, d_->cmdFloats);
+  const auto& f = d_->cmdFloats;
   d_->prepare(f.data(), static_cast<int>(f.size()), w, h);
   ComPtr<ID2D1Image> old;
   d_->dc->GetTarget(&old);
@@ -734,16 +792,92 @@ bool D2DRenderer::render_to_memory(const hud::CommandList& cl, int w, int h, std
     d_->set_err(L"Map", hr);
     return false;
   }
-  out.resize(static_cast<size_t>(w) * h * 4);
-  for (int yy = 0; yy < h; ++yy)
-    std::memcpy(out.data() + static_cast<size_t>(yy) * w * 4, m.bits + static_cast<size_t>(yy) * m.pitch,
-                static_cast<size_t>(w) * 4);
+  const size_t total = static_cast<size_t>(w) * h * 4;
+  if (!dirty) {
+    out.resize(total);
+    for (int yy = 0; yy < h; ++yy)
+      std::memcpy(out.data() + static_cast<size_t>(yy) * w * 4, m.bits + static_cast<size_t>(yy) * m.pitch,
+                  static_cast<size_t>(w) * 4);
+    cpu->Unmap();
+    return true;
+  }
+  DirtyBox prev = *dirty;
+  if (out.size() != total) {
+    out.assign(total, 0);
+    prev = {};
+  } else if (prev.x0 < 0 || prev.y0 < 0 || prev.x1 > w || prev.y1 > h || prev.empty()) {
+    if (prev.x0 < 0 || prev.y0 < 0 || prev.x1 > w || prev.y1 > h) {
+      std::memset(out.data(), 0, total);
+    }
+    prev = {};
+  }
+  int minX = w, minY = h, maxX = 0, maxY = 0, lit = 0;
+  const int wPairs = w / 2;
+  for (int yy = 0; yy < h; ++yy) {
+    const auto* srcRow = reinterpret_cast<const std::uint32_t*>(m.bits + static_cast<size_t>(yy) * m.pitch);
+    const auto* src64 = reinterpret_cast<const std::uint64_t*>(srcRow);
+    int firstPair = -1;
+    for (int p = 0; p < wPairs; ++p) {
+      if (src64[p] != 0) {
+        firstPair = p;
+        break;
+      }
+    }
+    int rx0 = w, rx1 = 0;
+    if (firstPair >= 0) {
+      const int xFirst = firstPair * 2;
+      rx0 = srcRow[xFirst] != 0 ? xFirst : xFirst + 1;
+      int lastPair = firstPair;
+      for (int p = wPairs - 1; p > firstPair; --p) {
+        if (src64[p] != 0) {
+          lastPair = p;
+          break;
+        }
+      }
+      if ((w & 1) && srcRow[w - 1] != 0) {
+        rx1 = w;
+      } else {
+        const int xLast = lastPair * 2;
+        rx1 = srcRow[xLast + 1] != 0 ? xLast + 2 : xLast + 1;
+      }
+    } else if ((w & 1) && srcRow[w - 1] != 0) {
+      rx0 = w - 1;
+      rx1 = w;
+    }
+    auto* dstRow = reinterpret_cast<std::uint32_t*>(out.data() + static_cast<size_t>(yy) * w * 4);
+    const bool wasDirtyRow = !prev.empty() && yy >= prev.y0 && yy < prev.y1;
+    if (rx0 < rx1) {
+      if (yy < minY) minY = yy;
+      maxY = yy + 1;
+      if (rx0 < minX) minX = rx0;
+      if (rx1 > maxX) maxX = rx1;
+      for (int xx = rx0; xx < rx1; ++xx) {
+        lit += ((srcRow[xx] >> 8) & 0xFFu) > 30u;
+      }
+      const int cx0 = wasDirtyRow ? std::min(rx0, prev.x0) : rx0;
+      const int cx1 = wasDirtyRow ? std::max(rx1, prev.x1) : rx1;
+      std::memcpy(dstRow + cx0, srcRow + cx0, static_cast<size_t>(cx1 - cx0) * 4);
+    } else if (wasDirtyRow) {
+      std::memset(dstRow + prev.x0, 0, static_cast<size_t>(prev.x1 - prev.x0) * 4);
+    }
+  }
   cpu->Unmap();
+  if (minX < maxX && minY < maxY) {
+    // Align to 4-pixel boundaries for exact mip1 (>>1) and mip2 (>>2) sub-rectangles.
+    dirty->x0 = minX & ~3;
+    dirty->y0 = minY & ~3;
+    dirty->x1 = std::min(w, (maxX + 3) & ~3);
+    dirty->y1 = std::min(h, (maxY + 3) & ~3);
+    dirty->lit = lit;
+  } else {
+    *dirty = {};
+  }
   return true;
 }
 
 void D2DRenderer::set_font_family(const std::wstring& family) {
   d_->family = family;
+  d_->layoutCache.clear();
   d_->fonts.clear();
 }
 

@@ -699,7 +699,7 @@ int main(int argc,char** argv) {
     if(speedTrendVisible(false,2) || !speedTrendVisible(false,-2.1) ||
        !speedTrendVisible(true,1) || speedTrendVisible(true,-.99)) return 19;
     std::vector<uint8_t> cruiseD2, landingD2;
-    for (int i=0;i<101;++i) {
+    for (int i=0;i<106;++i) {
         if(i>=6) f=baseline;
         f.p.loc=i==2?-2.6:.45; f.p.gs=i==2?2.4:-.38;
         s.gs_kt=i==1?142:139;
@@ -1111,6 +1111,31 @@ int main(int argc,char** argv) {
                 f.declutter=0; f.ls=false; f.fmsApproach=false; f.goAround=false;
                 f.fma={L"MAN TOGA  SRS     RWY",L"",L""};
                 f.armed.clear();
+            } else if(i==101 || i==102) {
+                // Non-metric MINIMUM with managed target altitude below the tape (normal and xwind).
+                hud.guidance={};
+                port::Collimator{}.prepare(f); f.glass.clear();
+                f.phase=Phase::Flight; f.declutter=0; f.xwind=i==102;
+                f.ls=false; f.gear=true; f.goAround=false; f.p.metric=false; f.p.stdBaro=true;
+                s.on_ground=false; s.ind_alt_ft=s.alt_ft=4850; s.radio_alt_ft=800;
+                f.p.altitude=3000; f.p.altManaged=true; f.p.altConstraint=false;
+                f.mda=4900; f.dh=0;
+                f.fma={L"SPEED    DES      NAV",L"",L""};
+                f.armed.clear();
+            } else if(i>=103 && i<=105) {
+                // CSN 13266 #23 (A320 Message Zone): PULL UP, STALL STALL, DISCONNECT AP FOR LDG.
+                hud.guidance={};
+                port::Collimator{}.prepare(f); f.glass.clear();
+                f.toliss=true; f.phase=Phase::Flight; f.declutter=i==105?2:0; f.xwind=false;
+                f.ls=false; f.gear=true; f.goAround=false; f.ap=true; f.fd=true;
+                s.on_ground=false; s.radio_alt_ft=120; s.ind_alt_ft=s.alt_ft=1200;
+                s.pitch_deg=-2.5; f.p.pitch=2.5; s.bank_deg=0; f.p.bank=0;
+                s.ias_kt=f.p.captIas=138; f.p.iasOK=true; f.p.altOK=true; f.p.attOK=true; f.p.hdgOK=true;
+                f.p.gpwsPullUp=i==103;
+                f.p.stallWarning=i==104;
+                f.p.stallMode=false; f.p.stall=port::absent;
+                f.fma={L"SPEED    G/S      LOC     CAT 1     AP1  ",L"",L""};
+                f.armed.clear();
             }
         }
         if(auto r=runways.select(f)){
@@ -1316,6 +1341,36 @@ int main(int argc,char** argv) {
                     std::cerr<<"i=96 betaFill="<<bt<<'\n';
                     return 271;
                 }
+                // In D2, roll scale and beta target cue must both be suppressed.
+                {
+                    auto d2On=f; d2On.declutter=2; d2On.p.betaTarget=true;
+                    auto d2Off=d2On; d2Off.p.betaTarget=false;
+                    auto hOn=std::make_unique<port::Hud>(), hOff=std::make_unique<port::Hud>();
+                    std::vector<uint8_t> pOn, pOff;
+                    if(!hOn->renderer.init_offscreen() || !hOff->renderer.init_offscreen() ||
+                       !hOn->render(d2On,pOn) || !hOff->render(d2Off,pOff) ||
+                       hOn->settings.show_roll || pOn!=pOff) {
+                        std::cerr<<"i=96 D2 beta target leaked\n";
+                        return 272;
+                    }
+                }
+                // On ground takeoff with RWY+LOC+FD, betaTarget fills the yaw bar (no BETA TARGET text).
+                {
+                    auto toBase=f; toBase.s.on_ground=true; toBase.phase=Phase::Takeoff;
+                    toBase.s.vy_fps=toBase.s.vs_fpm=toBase.s.radio_alt_ft=0;
+                    toBase.s.pitch_deg=0; toBase.p.pitch=0; toBase.s.bank_deg=0; toBase.p.bank=0;
+                    toBase.p.loc=0; toBase.p.yaw=0; toBase.fd=true; toBase.declutter=0;
+                    toBase.fma={L"MAN TOGA  SRS     RWY",L"",L""}; toBase.armed.clear();
+                    auto toBeta=toBase; toBeta.p.betaTarget=true;
+                    auto toNorm=toBase; toNorm.p.betaTarget=false;
+                    auto hBeta=std::make_unique<port::Hud>(), hNorm=std::make_unique<port::Hud>();
+                    std::vector<uint8_t> pBeta, pNorm;
+                    if(!hBeta->renderer.init_offscreen() || !hNorm->renderer.init_offscreen() ||
+                       !hBeta->render(toBeta,pBeta) || !hNorm->render(toNorm,pNorm) || pBeta==pNorm) {
+                        std::cerr<<"i=96 ground yaw bar fill missing\n";
+                        return 273;
+                    }
+                }
             }
             if(i==97 || i==98) {
                 if(!f.geometry || port::landingMode(f)!=port::LandingMode::Radio ||
@@ -1324,17 +1379,86 @@ int main(int argc,char** argv) {
                 if(i==97) {
                     int rows=0;
                     for(int y=560;y<760;++y) rows+=lit(620,y,650,y+1)>0;
-                    const int info=lit(60,738,185,819);
+                    const int info=lit(60,765,185,846);
                     if(!hud.guidance.stationFlag.empty() || info<150 || rows<150) {
                         std::cerr<<"i=97 info="<<info<<" rows="<<rows<<'\n';
                         return 280;
                     }
                 } else {
-                    const int glsFlag=lit(60,762,140,792), gsFlag=lit(985,480,1015,570);
+                    const int glsFlag=lit(60,789,140,819), gsFlag=lit(985,480,1015,570);
                     if(hud.guidance.stationFlag!=L"GLS" || glsFlag<20 || gsFlag<40) {
                         std::cerr<<"i=98 glsFlag="<<glsFlag<<" gsFlag="<<gsFlag<<'\n';
                         return 281;
                     }
+                }
+            }
+            if(i>=103 && i<=105) {
+                const wchar_t* expected=i==103?L"PULL UP":i==104?L"STALL STALL":L"DISCONNECT AP FOR LDG";
+                if(hud.guidance.message!=expected || lit(460,264,820,305)<100) {
+                    std::wcerr<<L"i="<<i<<L" msg="<<hud.guidance.message<<L" lit="<<lit(460,264,820,305)<<L'\n';
+                    return 289;
+                }
+                if(i==105) {
+                    auto check=[&](const port::Frame& q,const std::wstring& want,int code) {
+                        port::Guidance g; g.update(q);
+                        if(g.message!=want) { std::wcerr<<L"msg check "<<code<<L" got "<<g.message<<L'\n'; return false; }
+                        return true;
+                    };
+                    auto q=f; q.ap=false;
+                    if(!check(q,L"",290)) return 290;
+                    q=f; q.s.radio_alt_ft=150;
+                    if(!check(q,L"",291)) return 291;
+                    q=f; q.fma[0]=L"SPEED    G/S      LOC     CAT 3     AP1+2";
+                    if(!check(q,L"",292)) return 292;
+                    q.ls=true; q.fma[0]=L"SPEED    F-G/S    F-LOC   CAT 1     AP1  ";
+                    if(!check(q,L"DISCONNECT AP FOR LDG",293)) return 293;
+                    q.fma[0]=L"SPEED    F-G/S    F-LOC   CAT 3     AP1  ";
+                    if(!check(q,L"DISCONNECT AP FOR LDG",294)) return 294;
+                    q=f; q.p.stallWarning=true;
+                    if(!check(q,L"STALL STALL",295)) return 295;
+                    q.p.gpwsPullUp=true;
+                    if(!check(q,L"PULL UP",296)) return 296;
+                    q=f; q.ap=false; q.p.stallMode=true; q.p.stall=140; q.s.ias_kt=138;
+                    if(!check(q,L"STALL STALL",297)) return 297;
+                    q.s.ias_kt=142;
+                    if(!check(q,L"",298)) return 298;
+                    q=f; q.toliss=false; q.p.gpwsPullUp=true;
+                    if(!check(q,L"PULL UP",299)) return 299;
+                    q=f; q.toliss=false; q.p.stallWarning=true;
+                    if(!check(q,L"STALL STALL",300)) return 300;
+                    q=f; q.toliss=false; q.p.gpwsPullUp=false; q.p.stallWarning=false;
+                    if(!check(q,L"DISCONNECT AP FOR LDG",301)) return 301;
+                    q=f; q.p.stallWarning=true; q.p.windshear=true;
+                    if(!check(q,L"WINDSHEAR",302)) return 302;
+                    q=f; q.p.windshearAhead=true;
+                    if(!check(q,L"W/S AHEAD",303)) return 303;
+                    // Also verify readCalibra pulls A330 FWS stall/windshear and XP12 windshear_warning_systems.
+                    struct MockAlertReader {
+                        std::map<std::string,double> nums;
+                        double number(const std::string& k,double d=port::absent) const {
+                            auto it=nums.find(k); return it==nums.end()?d:it->second;
+                        }
+                        std::string layer(const std::string&) const { return {}; }
+                    } mr;
+                    mr.nums={{"sim/cockpit2/annunciators/GPWS",1},
+                             {"laminar/A333/fws/aco_stall",1},
+                             {"sim/cockpit2/annunciators/windshear_warning_systems",4}};
+                    float bugs[12]{};
+                    port::Pfd cp; cp.readCalibra(mr,bugs,false);
+                    if(!cp.gpwsPullUp || !cp.stallWarning || cp.windshear || !cp.windshearAhead) return 304;
+                    mr.nums["sim/cockpit2/annunciators/windshear_warning_systems"]=5;
+                    cp={}; cp.readCalibra(mr,bugs,false);
+                    if(!cp.windshear || cp.windshearAhead) return 305;
+                }
+            }
+            if(i==101 || i==102) {
+                // Verify MINIMUM is separated cleanly from the out-of-range managed target box below the tape.
+                const int targetRow=i==101?lit(1040,697,1155,728):lit(1040,402,1155,433);
+                const int gapRow=i==101?lit(1040,729,1155,736):lit(1040,434,1155,437);
+                const int minRow=i==101?lit(1040,778,1155,803):lit(1040,438,1155,462);
+                if(targetRow<100 || gapRow>0 || minRow<80) {
+                    std::cerr<<"i="<<i<<" target="<<targetRow<<" gap="<<gapRow<<" min="<<minRow<<'\n';
+                    return 288;
                 }
             }
             if(i==99 || i==100) {
@@ -1370,7 +1494,29 @@ int main(int argc,char** argv) {
             if(i>=84 && i<=87) {
                 if((hud.guidance.reminderAt>=0)!=(i==84) ||
                    (hud.guidance.stationFlag==L"ILS")!=(i==85) ||
-                   lit(64,763,190,790)<20) return 230+i-84;
+                   lit(64,790,190,817)<20) return 230+i-84;
+                if(i==86) {
+                    // Verify vertical separation: off-tape target (722) / Mach (752) / VOR1 (785..839).
+                    auto mv=f; mv.s.mach=.724; mv.s.ias_kt=286; mv.p.speed=200;
+                    mv.p.vor={1,L"GAO",114.7,port::absent,10.5};
+                    std::vector<uint8_t> mp;
+                    if(!hud.render(mv,mp)) return 234;
+                    auto mlit=[&](int l,int t,int r,int b){
+                        int c=0; for(int y=t;y<b;++y) for(int x=l;x<r;++x) c+=mp[(y*1280+x)*4+1]>100; return c;
+                    };
+                    if(mlit(100,698,185,722)<40 || mlit(100,722,185,729)>0 ||
+                       mlit(100,729,185,752)<40 || mlit(60,752,200,765)>0 ||
+                       mlit(60,765,200,840)<120) {
+                        std::cerr<<"i=86 mv tgt="<<mlit(100,698,185,722)<<" g1="<<mlit(100,722,185,729)
+                                 <<" mach="<<mlit(100,729,185,752)<<" g2="<<mlit(60,752,200,765)
+                                 <<" vor="<<mlit(60,765,200,840)<<'\n';
+                        return 234;
+                    }
+                    std::ofstream mf("hud_mach_vor.ppm",std::ios::binary);
+                    mf << "P6\n1280 1024\n255\n";
+                    for(size_t j=0;j<mp.size();j+=4)
+                        for(int c:{2,1,0}) mf.put(char(mp[j+c]+(255-mp[j+3])*(30-c*8)/255));
+                }
             }
             if(i>=81 && i<=83) {
                 // The EP stops short of the threshold. No anchor must not
@@ -1378,8 +1524,8 @@ int main(int argc,char** argv) {
                 int rows=0;
                 for(int y=645;y<750;++y) rows+=lit(637,y,644,y+1)>0;
                 if(i==83) {
-                    if(rows || lit(60,738,185,819)) return 222;
-                } else if(rows<40 || rows>85 || lit(60,738,185,819)<150 ||
+                    if(rows || lit(60,765,185,846)) return 222;
+                } else if(rows<40 || rows>85 || lit(60,765,185,846)<150 ||
                           (lit(637,565,644,620)>20)!=(i==81)) return 223;
             }
             if(i>=71 && i<=73) {
@@ -1434,7 +1580,7 @@ int main(int argc,char** argv) {
                     if(lit(roll?560:524,roll?609:775,roll?584:548,roll?633:798)<10) return 137; // LOC outer dot
                     if(!roll) {
                         int mid=xw?317:510;
-                        if(lit(977,mid-3,1023,mid+4)<50 || lit(62,752,166,815)<140) return 138;
+                        if(lit(977,mid-3,1023,mid+4)<50 || lit(62,779,166,842)<140) return 138;
                         if(lit(280,57,412,63)<35) return 139; // Armed brake separator
                     } else if(hud.settings.show_alt || hud.settings.show_vs ||
                               hud.guidance.accel>=0 || lit(150,423,161,444)<10 ||
@@ -1453,8 +1599,8 @@ int main(int argc,char** argv) {
                 if((lit(330,390,385,460)>20)!=(i==39)) return 121;
             }
             if(i==41 && (lit(350,243,376,258)<25 || lit(815,126,889,130)<20)) return 122;
-            // Hard braking carries the arrow near bottom limit with [MAX] box beside its tip.
-            if(i==42 && (hud.guidance.accel>-5 || lit(396,456,414,482)<12 || lit(360,370,415,435)<12)) return 123;
+            // Hard braking carries the arrow near bottom limit with unboxed RTO below its tip (no [MAX] box).
+            if(i==42 && (hud.guidance.accel>-5 || lit(394,475,421,486)<40 || lit(425,440,470,480)>0)) return 123;
         }
         if (i==4 && (!hud.guidance.pulse || hud.guidance.showDirector)) return 17;
         if (i==5 && hud.guidance.pulse) return 18;

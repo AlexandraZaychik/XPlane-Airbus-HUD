@@ -53,6 +53,20 @@ std::string assetData(size_t i, bool a320) {
 constexpr std::string_view v2Arm =
     "ANIM_trans -0.3498581 0.9146750 -3.6828595 -0.3498581 0.9146750 -3.6828595";
 
+std::string stripSpecular(std::string_view data) {
+    std::string out(data);
+    for (std::string_view specular : {"GLOBAL_specular 0.65\n", "GLOBAL_specular 0.45\n"}) {
+        if (const auto pos = out.find(specular); pos != out.npos) out.erase(pos, specular.size());
+    }
+    return out;
+}
+
+std::string replaceSpecular(std::string_view data, std::string_view from, std::string_view to) {
+    std::string out(data);
+    if (const auto pos = out.find(from); pos != out.npos) out.replace(pos, from.size(), to);
+    return out;
+}
+
 // Reconstruct the exact v2 payload without shipping a second copy of the mesh.
 bool matchesV2(size_t i, std::string_view data) {
     if (i >= 2) return false;
@@ -67,15 +81,19 @@ bool matchesV2(size_t i, std::string_view data) {
     if (i==0) {
         if (!replace("ANIM_trans 0.0332800 -1.3794000 7.6338000 0.0332800 -1.3794000 7.6338000",
                      "ANIM_trans 0.0702800 -1.3934000 7.6068000 0.0702800 -1.3934000 7.6068000")) return false;
-    } else if (!replace("# A330 pane v3","# A330 pane v2")) return false;
+    } else if (!replace("GLOBAL_specular 0.65\n","") || !replace("# A330 pane v3","# A330 pane v2")) return false;
     return mesh == data;
 }
 
 bool knownAsset(size_t i, std::string_view data, bool a320) {
-    if (a320) return data == assetData(i, true);
+    const auto current = assetData(i, a320);
+    if (data == current) return true;
+    if (i == 1 && (data == stripSpecular(current) ||
+                   data == replaceSpecular(current, "GLOBAL_specular 0.65\n", "GLOBAL_specular 0.45\n"))) return true;
+    if (i == 2 && (data == resource(113) || data == resource(114))) return true;
+    if (a320) return false;
     const auto old = resource(103 + static_cast<unsigned>(i));
-    return data == old || data == assetData(i, false) ||
-           (i < 2 && data == unifiedBindings(std::string(old))) || matchesV2(i,data);
+    return data == old || (i < 2 && data == unifiedBindings(std::string(old))) || matchesV2(i,data);
 }
 
 void checkAsset(size_t i, const fs::path& path, const File& current, bool a320, bool chinese) {
@@ -312,87 +330,117 @@ void patchCockpit(std::string& text, bool a320, bool installed, bool remove, boo
     check(keyword == "POINT_COUNTS" && countsAt < firstIndex && vertices == actualVertices &&
           indices == actualIndices && indexEnd < text.size(), chinese);
 
-    const auto storage = textResource(102);
-    const std::string_view mesh(storage);
-    const auto vertexEnd = mesh.find("\n\n");
-    const auto indexStart = vertexEnd + 2;
-    const auto commandStart = mesh.find("\n\n", indexStart) + 2;
-    const auto vertexRows = mesh.substr(0, vertexEnd + 1);
-    std::string newVertices;
-    addLines(newVertices, vertexRows, eol);
-    const auto addedVertices = std::count(vertexRows.begin(), vertexRows.end(), '\n');
+    struct MeshPatch {
+        std::string newVertices;
+        ptrdiff_t addedVertices = 0;
+        std::vector<int> extraIndices;
+        std::string newIndices;
+        std::string previousCommands;
+        std::string updatedCommands;
+        std::string matchedCommands;
+        size_t cmdPos = std::string::npos;
+        int baseVertices = 0;
+        int baseIndices = 0;
+    };
+    const auto buildPatch = [&](unsigned resourceId) {
+        MeshPatch p;
+        const auto storage = textResource(resourceId);
+        const std::string_view mesh(storage);
+        const auto vertexEnd = mesh.find("\n\n");
+        const auto indexStart = vertexEnd + 2;
+        const auto commandStart = mesh.find("\n\n", indexStart) + 2;
+        const auto vertexRows = mesh.substr(0, vertexEnd + 1);
+        addLines(p.newVertices, vertexRows, eol);
+        p.addedVertices = std::count(vertexRows.begin(), vertexRows.end(), '\n');
 
-    std::istringstream numbers{std::string(mesh.substr(indexStart, commandStart - indexStart - 2))};
-    std::vector<int> extraIndices;
-    for (int index; numbers >> index;) extraIndices.push_back(index);
-    if (installed) {
-        check(vertices >= addedVertices && indices >= static_cast<int>(extraIndices.size()), chinese);
-        vertices -= static_cast<int>(addedVertices);
-        indices -= static_cast<int>(extraIndices.size());
-    }
-    for (auto& index : extraIndices) index += vertices;
-    std::string newIndices;
-    if (text[indexEnd - 1] != '\n') newIndices.append(eol);
-    for (size_t i = 0; i < extraIndices.size();) {
-        const size_t count = extraIndices.size() - i >= 10 ? 10 : 1;
-        newIndices += count == 10 ? "IDX10" : "IDX";
-        for (size_t j = 0; j < count; ++j) newIndices += " " + std::to_string(extraIndices[i++]);
-        newIndices.append(eol);
-    }
-
-    std::string commands(eol);
-    std::istringstream commandRows{std::string(mesh.substr(commandStart))};
-    for (std::string row; std::getline(commandRows, row);) {
-        if (row.starts_with("TRIS ")) {
-            const auto end = row.find(' ', 5);
-            row.replace(5, end - 5, std::to_string(indices + std::stoi(row.substr(5, end - 5))));
+        std::istringstream numbers{std::string(mesh.substr(indexStart, commandStart - indexStart - 2))};
+        for (int index; numbers >> index;) p.extraIndices.push_back(index);
+        p.baseVertices = vertices;
+        p.baseIndices = indices;
+        if (installed) {
+            if (p.baseVertices < p.addedVertices || p.baseIndices < static_cast<int>(p.extraIndices.size())) {
+                return p;
+            }
+            p.baseVertices -= static_cast<int>(p.addedVertices);
+            p.baseIndices -= static_cast<int>(p.extraIndices.size());
         }
-        commands.append(row).append(eol);
-    }
-    const auto previousCommands = unifiedBindings(commands);
-    auto updatedCommands = previousCommands;
-    if (a320) {
-        auto replaceOnce = [&](std::string_view from, std::string_view to) {
-            const auto at = updatedCommands.find(from);
-            check(at != std::string::npos, chinese);
-            updatedCommands.replace(at, from.size(), to);
-        };
-        const std::string sep(eol);
-        replaceOnce(sep + "# CalibraHUD" + sep + "ANIM_begin" + sep +
-                    "ANIM_trans 0.0121920 0.3230880 5.9283600 0.0121920 0.3230880 5.9283600" + sep,
-                    sep + "# ToLissHUD" + sep);
-        replaceOnce("ANIM_trans -0.4862920 0.5076620 -4.0180725 -0.4862920 0.5076620 -4.0180725",
-                    "ANIM_trans -0.5180000 0.3750000 -4.4100000 -0.5180000 0.3750000 -4.4100000");
-        const auto tail = "ATTR_draw_enable" + sep + "ANIM_end" + sep;
-        check(updatedCommands.ends_with(tail), chinese);
-        updatedCommands.resize(updatedCommands.size() - (sep.size() + 8));
-    } else {
-        const auto arm = updatedCommands.find("ANIM_trans -0.3498581 ");
-        check(arm != std::string::npos, chinese);
-        updatedCommands.replace(arm, updatedCommands.find_first_of("\r\n",arm)-arm,resource(110));
-    }
+        for (auto& index : p.extraIndices) index += p.baseVertices;
+        if (text[indexEnd - 1] != '\n') p.newIndices.append(eol);
+        for (size_t i = 0; i < p.extraIndices.size();) {
+            const size_t count = p.extraIndices.size() - i >= 10 ? 10 : 1;
+            p.newIndices += count == 10 ? "IDX10" : "IDX";
+            for (size_t j = 0; j < count; ++j) p.newIndices += " " + std::to_string(p.extraIndices[i++]);
+            p.newIndices.append(eol);
+        }
+
+        std::string commands(eol);
+        std::istringstream commandRows{std::string(mesh.substr(commandStart))};
+        for (std::string row; std::getline(commandRows, row);) {
+            if (row.starts_with("TRIS ")) {
+                const auto end = row.find(' ', 5);
+                row.replace(5, end - 5, std::to_string(p.baseIndices + std::stoi(row.substr(5, end - 5))));
+            }
+            commands.append(row).append(eol);
+        }
+        p.previousCommands = unifiedBindings(commands);
+        p.updatedCommands = p.previousCommands;
+        if (a320) {
+            auto replaceOnce = [&](std::string_view from, std::string_view to) {
+                const auto at = p.updatedCommands.find(from);
+                check(at != std::string::npos, chinese);
+                p.updatedCommands.replace(at, from.size(), to);
+            };
+            const std::string sep(eol);
+            replaceOnce(sep + "# CalibraHUD" + sep + "ANIM_begin" + sep +
+                        "ANIM_trans 0.0121920 0.3230880 5.9283600 0.0121920 0.3230880 5.9283600" + sep,
+                        sep + "# ToLissHUD" + sep);
+            replaceOnce("ANIM_trans -0.4862920 0.5076620 -4.0180725 -0.4862920 0.5076620 -4.0180725",
+                        "ANIM_trans -0.5180000 0.3750000 -4.4100000 -0.5180000 0.3750000 -4.4100000");
+            const auto tail = "ATTR_draw_enable" + sep + "ANIM_end" + sep;
+            check(p.updatedCommands.ends_with(tail), chinese);
+            p.updatedCommands.resize(p.updatedCommands.size() - (sep.size() + 8));
+        } else {
+            const auto arm = p.updatedCommands.find("ANIM_trans -0.3498581 ");
+            check(arm != std::string::npos, chinese);
+            p.updatedCommands.replace(arm, p.updatedCommands.find_first_of("\r\n", arm) - arm, resource(110));
+        }
+        if (installed) {
+            p.matchedCommands = commands;
+            if (a320) {
+                p.matchedCommands = p.updatedCommands;
+            } else {
+                const auto arm = p.previousCommands.find("ANIM_trans -0.3498581 ");
+                check(arm != std::string::npos, chinese);
+                auto v2Commands = p.previousCommands;
+                v2Commands.replace(arm, v2Commands.find_first_of("\r\n", arm) - arm, v2Arm);
+                if (text.find(p.updatedCommands) != text.npos) p.matchedCommands = p.updatedCommands;
+                else if (text.find(v2Commands) != text.npos) p.matchedCommands = v2Commands;
+                else if (text.find(p.previousCommands) != text.npos) p.matchedCommands = p.previousCommands;
+            }
+            const auto cmd = text.find(p.matchedCommands);
+            if (firstIndex >= p.newVertices.size() && indexEnd >= p.newIndices.size() &&
+                text.compare(firstIndex - p.newVertices.size(), p.newVertices.size(), p.newVertices) == 0 &&
+                text.compare(indexEnd - p.newIndices.size(), p.newIndices.size(), p.newIndices) == 0 &&
+                cmd != text.npos && cmd >= indexEnd && text.find(p.matchedCommands, cmd + 1) == text.npos) {
+                p.cmdPos = cmd;
+            }
+        }
+        return p;
+    };
+
     const auto original = std::string(lineAt(text, countsAt));
     const std::string header = a320 ? "# ToLissHUD counts " : "# CalibraHUD counts ";
     if (installed) {
-        if (a320) {
-            commands = updatedCommands;
-        } else {
-            const auto arm = previousCommands.find("ANIM_trans -0.3498581 ");
-            check(arm != std::string::npos, chinese);
-            auto v2Commands = previousCommands;
-            v2Commands.replace(arm,v2Commands.find_first_of("\r\n",arm)-arm,v2Arm);
-            if (text.find(updatedCommands) != text.npos) commands = updatedCommands;
-            else if (text.find(v2Commands) != text.npos) commands = v2Commands;
-            else if (text.find(previousCommands) != text.npos) commands = previousCommands;
+        bool legacyMesh = false;
+        auto active = buildPatch(102);
+        if (active.cmdPos == text.npos) {
+            active = buildPatch(115);
+            legacyMesh = true;
         }
-        auto cmd = text.find(commands);
-        check(firstIndex >= newVertices.size() && indexEnd >= newIndices.size() &&
-              text.compare(firstIndex-newVertices.size(), newVertices.size(), newVertices) == 0 &&
-              text.compare(indexEnd-newIndices.size(), newIndices.size(), newIndices) == 0 &&
-              cmd != text.npos && cmd >= indexEnd && text.find(commands, cmd+1) == text.npos, chinese);
+        check(active.cmdPos != text.npos, chinese);
         auto saved = text.find(header);
-        std::string restored = "POINT_COUNTS " + std::to_string(vertices) + " " +
-            std::to_string(lines) + " " + std::to_string(lights) + " " + std::to_string(indices);
+        std::string restored = "POINT_COUNTS " + std::to_string(active.baseVertices) + " " +
+            std::to_string(lines) + " " + std::to_string(lights) + " " + std::to_string(active.baseIndices);
         size_t length = original.size();
         if (saved != text.npos) {
             check(saved == countsAt + length + eol.size(), chinese);
@@ -401,27 +449,31 @@ void patchCockpit(std::string& text, bool a320, bool installed, bool remove, boo
             int v, l, t, n;
             std::istringstream input(restored);
             check((input >> keyword >> v >> l >> t >> n) && keyword == "POINT_COUNTS" &&
-                  v == vertices && l == lines && t == lights && n == indices, chinese);
+                  v == active.baseVertices && l == lines && t == lights && n == active.baseIndices, chinese);
             length += eol.size() + row.size();
         }
-        if (!remove) {
-            text.replace(cmd, commands.size(), updatedCommands);
+        if (!remove && !legacyMesh) {
+            text.replace(active.cmdPos, active.matchedCommands.size(), active.updatedCommands);
             return;
         }
-        text.erase(cmd, commands.size());
-        text.erase(indexEnd-newIndices.size(), newIndices.size());
-        text.erase(firstIndex-newVertices.size(), newVertices.size());
+        text.erase(active.cmdPos, active.matchedCommands.size());
+        text.erase(indexEnd - active.newIndices.size(), active.newIndices.size());
+        text.erase(firstIndex - active.newVertices.size(), active.newVertices.size());
         text.replace(countsAt, length, restored);
         check(text.find(marker) == text.npos && text.find("CalibraHUD/") == text.npos &&
               text.find("ToLissHUD/") == text.npos, chinese);
+        if (remove) return;
+        // Re-apply the new mesh cleanly when upgrading from resource 115.
+        patchCockpit(text, a320, false, false, chinese);
         return;
     }
-    text.append(updatedCommands);
-    text.insert(indexEnd, newIndices);
-    text.insert(firstIndex, newVertices);
+    const auto fresh = buildPatch(102);
+    text.append(fresh.updatedCommands);
+    text.insert(indexEnd, fresh.newIndices);
+    text.insert(firstIndex, fresh.newVertices);
     text.replace(countsAt, original.size(),
-        "POINT_COUNTS " + std::to_string(vertices + addedVertices) + " " + std::to_string(lines) +
-        " " + std::to_string(lights) + " " + std::to_string(indices + extraIndices.size()) +
+        "POINT_COUNTS " + std::to_string(vertices + fresh.addedVertices) + " " + std::to_string(lines) +
+        " " + std::to_string(lights) + " " + std::to_string(indices + fresh.extraIndices.size()) +
         std::string(eol) + header + original);
 }
 

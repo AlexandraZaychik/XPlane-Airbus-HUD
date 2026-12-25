@@ -7,6 +7,7 @@
 #define XPLM_API
 #include "avionics.hpp"
 #include <iostream>
+#include <regex>
 #include <set>
 
 namespace {

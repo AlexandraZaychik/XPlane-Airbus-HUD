@@ -51,8 +51,14 @@ class D2DRenderer {
 
   // Draw one frame into the window (empty list = clear). Recreates the device after a loss.
   bool frame(const hud::CommandList& cl);
+  struct DirtyBox {
+    int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    int lit = 0;
+    bool empty() const { return x0 >= x1 || y0 >= y1; }
+  };
   // Draw into a w x h bitmap; out = premultiplied BGRA rows (w * h * 4 bytes).
-  bool render_to_memory(const hud::CommandList& cl, int w, int h, std::vector<std::uint8_t>& out);
+  bool render_to_memory(const hud::CommandList& cl, int w, int h, std::vector<std::uint8_t>& out,
+                        DirtyBox* dirty = nullptr);
 
   void set_font_family(const std::wstring& family);
   const std::wstring& error() const;
